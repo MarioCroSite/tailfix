@@ -1,0 +1,17 @@
+ingest:
+  kind: nop
+
+detect:
+  window: 60s
+  min_events: 5
+  error_rate_threshold: 0.5
+  critical_burst_threshold: 3
+
+llm:
+  kind: stub
+
+scm:
+  kind: nop
+
+output:
+  dir: ./out
