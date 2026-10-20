@@ -1,0 +1,197 @@
+package anthropic
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"time"
+
+	"tailfix/internal/ports"
+)
+
+const (
+	defaultModel     = "claude-sonnet-4-6"
+	anthropicVersion = "2023-06-01"
+	maxTokens        = 1024
+)
+
+type Provider struct {
+	apiKey  string
+	model   string
+	baseURL string
+	client  *http.Client
+}
+
+func New(apiKey, model string) (*Provider, error) {
+	if apiKey == "" {
+		return nil, fmt.Errorf("TAILFIX_ANTHROPIC_API_KEY is required")
+	}
+	if model == "" {
+		model = defaultModel
+	}
+	return &Provider{
+		apiKey:  apiKey,
+		model:   model,
+		baseURL: "https://api.anthropic.com",
+		client:  &http.Client{Timeout: 60 * time.Second},
+	}, nil
+}
+
+// NewWithBaseURL creates a Provider pointing at a custom base URL (for tests).
+func NewWithBaseURL(apiKey, model, baseURL string) *Provider {
+	if model == "" {
+		model = defaultModel
+	}
+	return &Provider{
+		apiKey:  apiKey,
+		model:   model,
+		baseURL: baseURL,
+		client:  &http.Client{Timeout: 60 * time.Second},
+	}
+}
+
+func (p *Provider) Complete(ctx context.Context, req ports.LLMRequest) (ports.LLMResponse, error) {
+	if req.Schema != nil {
+		return p.doCompleteStructured(ctx, req)
+	}
+	return p.doCompletePlain(ctx, req)
+}
+
+// --- request/response types ---
+
+type message struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+type plainRequest struct {
+	Model     string    `json:"model"`
+	MaxTokens int       `json:"max_tokens"`
+	System    string    `json:"system"`
+	Messages  []message `json:"messages"`
+}
+
+type plainResponse struct {
+	Content []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	} `json:"content"`
+}
+
+type toolDef struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	InputSchema map[string]any `json:"input_schema"`
+}
+
+type toolChoice struct {
+	Type string `json:"type"`
+	Name string `json:"name"`
+}
+
+type structuredRequest struct {
+	Model      string      `json:"model"`
+	MaxTokens  int         `json:"max_tokens"`
+	System     string      `json:"system"`
+	Messages   []message   `json:"messages"`
+	Tools      []toolDef   `json:"tools,omitempty"`
+	ToolChoice *toolChoice `json:"tool_choice,omitempty"`
+}
+
+type structuredResponse struct {
+	Content []json.RawMessage `json:"content"`
+}
+
+type toolUseBlock struct {
+	Type  string         `json:"type"`
+	Name  string         `json:"name"`
+	Input map[string]any `json:"input"`
+}
+
+// do executes a POST to /v1/messages, checks the status, and returns the open response body.
+// Callers must close resp.Body.
+func (p *Provider) do(ctx context.Context, body any) (*http.Response, error) {
+	buf, err := json.Marshal(body)
+	if err != nil {
+		return nil, fmt.Errorf("marshal request: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/v1/messages", bytes.NewReader(buf))
+	if err != nil {
+		return nil, fmt.Errorf("build request: %w", err)
+	}
+	req.Header.Set("x-api-key", p.apiKey)
+	req.Header.Set("anthropic-version", anthropicVersion)
+	req.Header.Set("content-type", "application/json")
+
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("anthropic request: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		return nil, fmt.Errorf("anthropic returned %d", resp.StatusCode)
+	}
+	return resp, nil
+}
+
+func (p *Provider) doCompletePlain(ctx context.Context, req ports.LLMRequest) (ports.LLMResponse, error) {
+	resp, err := p.do(ctx, plainRequest{
+		Model:     p.model,
+		MaxTokens: maxTokens,
+		System:    req.System,
+		Messages:  []message{{Role: "user", Content: req.User}},
+	})
+	if err != nil {
+		return ports.LLMResponse{}, err
+	}
+	defer resp.Body.Close()
+
+	var mr plainResponse
+	if err := json.NewDecoder(resp.Body).Decode(&mr); err != nil {
+		return ports.LLMResponse{}, fmt.Errorf("decode response: %w", err)
+	}
+	if len(mr.Content) == 0 {
+		return ports.LLMResponse{}, fmt.Errorf("empty response from anthropic")
+	}
+	return ports.LLMResponse{Content: mr.Content[0].Text}, nil
+}
+
+func (p *Provider) doCompleteStructured(ctx context.Context, req ports.LLMRequest) (ports.LLMResponse, error) {
+	name := req.SchemaName
+	if name == "" {
+		name = "output"
+	}
+	resp, err := p.do(ctx, structuredRequest{
+		Model:     p.model,
+		MaxTokens: maxTokens,
+		System:    req.System,
+		Messages:  []message{{Role: "user", Content: req.User}},
+		Tools:     []toolDef{{Name: name, Description: "Structured output", InputSchema: req.Schema}},
+		ToolChoice: &toolChoice{Type: "tool", Name: name},
+	})
+	if err != nil {
+		return ports.LLMResponse{}, err
+	}
+	defer resp.Body.Close()
+
+	var mr structuredResponse
+	if err := json.NewDecoder(resp.Body).Decode(&mr); err != nil {
+		return ports.LLMResponse{}, fmt.Errorf("decode response: %w", err)
+	}
+	for _, raw := range mr.Content {
+		var block toolUseBlock
+		if err := json.Unmarshal(raw, &block); err != nil {
+			continue
+		}
+		if block.Type == "tool_use" {
+			b, err := json.Marshal(block.Input)
+			if err != nil {
+				return ports.LLMResponse{}, fmt.Errorf("marshal tool input: %w", err)
+			}
+			return ports.LLMResponse{Content: string(b)}, nil
+		}
+	}
+	return ports.LLMResponse{}, fmt.Errorf("no tool_use block in anthropic response")
+}
