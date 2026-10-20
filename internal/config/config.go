@@ -7,15 +7,17 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+	"tailfix/internal/resilience"
 )
 
 type Config struct {
-	Ingest  IngestConfig   `yaml:"ingest"`
-	Detect  DetectConfig   `yaml:"detect"`
-	LLM     LLMConfig      `yaml:"llm"`
-	SCM     SCMConfig      `yaml:"scm"`
-	Targets []TargetConfig `yaml:"targets"`
-	Output  OutputConfig   `yaml:"output"`
+	Ingest     IngestConfig      `yaml:"ingest"`
+	Detect     DetectConfig      `yaml:"detect"`
+	LLM        LLMConfig         `yaml:"llm"`
+	SCM        SCMConfig         `yaml:"scm"`
+	Targets    []TargetConfig    `yaml:"targets"`
+	Output     OutputConfig      `yaml:"output"`
+	Resilience resilience.Config `yaml:"resilience"`
 }
 
 type IngestConfig struct {

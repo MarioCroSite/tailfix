@@ -18,6 +18,7 @@ import (
 	"tailfix/internal/ports"
 	"tailfix/internal/sanitizer"
 	"tailfix/internal/stacktrace"
+	"tailfix/internal/validator"
 	detect "tailfix/internal/usecases/detect"
 	pipeline "tailfix/internal/usecases/pipeline"
 )
@@ -62,6 +63,7 @@ func Run(ctx context.Context, cfgPath string) error {
 		if anthropicErr != nil {
 			return fmt.Errorf("anthropic provider: %w", anthropicErr)
 		}
+		p.WithResilience(cfg.Resilience)
 		provider = p
 	case "stub", "":
 		provider = stub.New()
@@ -82,6 +84,7 @@ func Run(ctx context.Context, cfgPath string) error {
 		if ghErr != nil {
 			return fmt.Errorf("github adapter: %w", ghErr)
 		}
+		opener.WithResilience(cfg.Resilience)
 		defaultTarget = opener
 		defaultFetcher = opener
 	case "nop", "":
@@ -110,6 +113,7 @@ func Run(ctx context.Context, cfgPath string) error {
 		if ghErr != nil {
 			return fmt.Errorf("github adapter for service %q: %w", t.Service, ghErr)
 		}
+		opener.WithResilience(cfg.Resilience)
 		routingTable[t.Service] = serviceRoute{target: opener, fetcher: opener}
 	}
 
@@ -120,7 +124,10 @@ func Run(ctx context.Context, cfgPath string) error {
 		CriticalBurstThreshold: cfg.Detect.CriticalBurstThreshold,
 	}
 
+	// Build the validator and pipeline options once — not per incident.
+	goValidator := validator.NewGo()
 	pipeOpts := []pipeline.Option{
+		pipeline.WithValidator(goValidator),
 		pipeline.WithLogger(logger),
 	}
 

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"tailfix/internal/domain"
+	"tailfix/internal/resilience"
 )
 
 // Config holds GitHub connection settings for a single repository.
@@ -24,9 +25,11 @@ type Config struct {
 // PROpener opens draft PRs and fetches source files from a GitHub repository.
 // It implements both ports.PRTarget and ports.FileFetcher.
 type PROpener struct {
-	cfg     Config
-	baseURL string
-	client  *http.Client
+	cfg           Config
+	baseURL       string
+	client        *http.Client
+	fetchExecutor *resilience.Executor[string]
+	prExecutor    *resilience.Executor[string]
 }
 
 func New(cfg Config) (*PROpener, error) {
@@ -58,7 +61,26 @@ func NewWithBaseURL(cfg Config, baseURL string) *PROpener {
 	}
 }
 
+// WithResilience configures the resilience stack for this opener.
+// Two executors are built (one for FetchFile, one for OpenDraftPR) so each
+// maintains independent circuit-breaker and rate-limiter state.
+func (o *PROpener) WithResilience(cfg resilience.Config) *PROpener {
+	o.fetchExecutor = resilience.NewExecutor[string](cfg)
+	o.prExecutor = resilience.NewExecutor[string](cfg)
+	return o
+}
+
+// OpenDraftPR wraps doOpenDraftPR with the configured resilience policies.
 func (o *PROpener) OpenDraftPR(ctx context.Context, patch domain.Patch) (string, error) {
+	if o.prExecutor != nil {
+		return o.prExecutor.Execute(ctx, func(ctx context.Context) (string, error) {
+			return o.doOpenDraftPR(ctx, patch)
+		})
+	}
+	return o.doOpenDraftPR(ctx, patch)
+}
+
+func (o *PROpener) doOpenDraftPR(ctx context.Context, patch domain.Patch) (string, error) {
 	baseSHA, err := o.getBranchSHA(ctx, o.cfg.BaseBranch)
 	if err != nil {
 		return "", fmt.Errorf("get base SHA: %w", err)
@@ -185,7 +207,17 @@ func (o *PROpener) setHeaders(req *http.Request) {
 	req.Header.Set("Content-Type", "application/json")
 }
 
+// FetchFile wraps doFetchFile with the configured resilience policies.
 func (o *PROpener) FetchFile(ctx context.Context, path string) (string, error) {
+	if o.fetchExecutor != nil {
+		return o.fetchExecutor.Execute(ctx, func(ctx context.Context) (string, error) {
+			return o.doFetchFile(ctx, path)
+		})
+	}
+	return o.doFetchFile(ctx, path)
+}
+
+func (o *PROpener) doFetchFile(ctx context.Context, path string) (string, error) {
 	url := fmt.Sprintf("%s/repos/%s/%s/contents/%s?ref=%s",
 		o.baseURL, o.cfg.Owner, o.cfg.Repo, path, o.cfg.BaseBranch)
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)

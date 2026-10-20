@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"tailfix/internal/ports"
+	"tailfix/internal/resilience"
 )
 
 const (
@@ -18,10 +19,11 @@ const (
 )
 
 type Provider struct {
-	apiKey  string
-	model   string
-	baseURL string
-	client  *http.Client
+	apiKey   string
+	model    string
+	baseURL  string
+	client   *http.Client
+	executor *resilience.Executor[ports.LLMResponse]
 }
 
 func New(apiKey, model string) (*Provider, error) {
@@ -52,7 +54,25 @@ func NewWithBaseURL(apiKey, model, baseURL string) *Provider {
 	}
 }
 
+// WithResilience configures the resilience stack for this provider.
+// The executor is built once and reused across calls so that the circuit breaker
+// and rate limiter retain their state.
+func (p *Provider) WithResilience(cfg resilience.Config) *Provider {
+	p.executor = resilience.NewExecutor[ports.LLMResponse](cfg)
+	return p
+}
+
+// Complete wraps doComplete with the configured resilience policies.
 func (p *Provider) Complete(ctx context.Context, req ports.LLMRequest) (ports.LLMResponse, error) {
+	if p.executor != nil {
+		return p.executor.Execute(ctx, func(ctx context.Context) (ports.LLMResponse, error) {
+			return p.doComplete(ctx, req)
+		})
+	}
+	return p.doComplete(ctx, req)
+}
+
+func (p *Provider) doComplete(ctx context.Context, req ports.LLMRequest) (ports.LLMResponse, error) {
 	if req.Schema != nil {
 		return p.doCompleteStructured(ctx, req)
 	}
