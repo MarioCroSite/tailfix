@@ -1,0 +1,17 @@
+# Default config uses stub LLM and nop SCM so the stack starts without API keys.
+# To use real providers, set the env vars in .env and change the kinds below.
+
+ingest:
+  kind: loki
+  url: http://loki:3100
+  query: '{level="error"}'
+  poll_interval: 10s
+
+llm:
+  kind: stub          # change to: anthropic (requires TAILFIX_ANTHROPIC_API_KEY)
+
+scm:
+  kind: nop           # change to: github (requires TAILFIX_GITHUB_TOKEN + owner/repo)
+  # owner: YourGitHubUser
+  # repo: your-repo
+  # base_branch: main
