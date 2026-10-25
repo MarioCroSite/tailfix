@@ -97,3 +97,8 @@ func TestOpenInvalidDSN(t *testing.T) {
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), "s3cret")
 }
+
+func TestOpenSizesPoolForLocksAndPipelines(t *testing.T) {
+	s := openTest(t)
+	assert.GreaterOrEqual(t, s.pool.Config().MaxConns, int32(defaultMaxConns))
+}

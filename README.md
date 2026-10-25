@@ -18,12 +18,16 @@ Loki error burst → sanitize → detect → triage → analyse → remediate �
 | **Persistent cursor** | With `state.kind: postgres` the Loki position survives restarts, so errors logged while tailfix was down are still read; a second instance waits as a hot standby |
 | **Multiline stack traces** | Traces shipped one line per Loki entry (Java/Kotlin, Python, Go, Node) are joined back into one event |
 | **Level detection** | Error level from Loki labels, JSON, logfmt or plain text (`ERROR`, `err`, `fatal`, `SEVERE`, …); a stack trace counts as an error even when logged at `INFO`/`WARN`; non-errors are ignored |
-| **Burst detection** | Sliding-window detector fires when error rate or critical burst threshold is crossed |
+| **Error signatures** | Every error gets a stable signature (service + error type + first frame in your code, line numbers ignored), so the same exception in two places is two errors and one error keeps its identity across restarts |
+| **Per-signature detection** | One incident per distinct error once it reaches `min_occurrences` within `window` (default: the first occurrence), after gathering more events for `collect_for` |
+| **PR deduplication** | GitHub is the source of truth: an open PR or issue for the signature means skip; after a merge or close the next occurrence opens a new PR that links to the previous one; the `tailfix:ignore` label silences an error |
+| **Issues for non-code problems** | When the analysis concludes the error is not fixable in code (or no valid fix is found), tailfix opens a GitHub issue with the root cause and suggested action instead of a PR |
+| **Readable branches** | Configurable per team: `bug/PAY-3f9a1c-nullpointer-findbyuser`; PR titles start with `[PAY-3f9a1c]` |
 | **Concurrent ingest workers** | Each `targets:` entry with a `loki_query` gets its own goroutine + detector — multiple repos are monitored fully in parallel |
 | **Bounded pipeline concurrency** | Up to 5 LLM+GitHub pipelines run simultaneously; a channel semaphore prevents unbounded goroutine growth |
 | **Graceful shutdown** | SIGTERM drains in-flight pipelines, each bounded by `pipeline.timeout` (default 10m), before the process exits |
 | **Sensitive-data redaction** | Strips passwords, tokens, API keys, and `Authorization` headers from log messages before detection |
-| **Stacktrace parsing** | Extracts up to 3 unique source file paths from any stack trace — generic path extractor covers most runtimes; JVM languages (Java, Kotlin) use class-name reconstruction |
+| **Stacktrace parsing** | Java, Kotlin, TypeScript/JavaScript, Python and Go traces → error type and frames (JVM `Caused by` root cause first), mapped onto the repository tree by longest path-suffix match |
 | **Code-aware fixes** | Fetches the source files from the stack trace and the files named by the analysis from GitHub and gives them to the LLM as context |
 | **Three-stage LLM pipeline** | Triage → root-cause analysis → remediation, each as a focused prompt with its own output budget |
 | **Structured LLM output** | All LLM calls use JSON Schema (`tool_use`) — no brittle regex parsing; truncated responses (`max_tokens`) are detected and never used |
@@ -34,7 +38,7 @@ Loki error burst → sanitize → detect → triage → analyse → remediate �
 | **Patch validation** | Before a PR is opened: edits must apply cleanly, touch only provided source files, and change something; Go files must still parse. Build and test checks belong to the target repo's CI |
 | **Repair loop** | A rejected, truncated, or unparseable remediation is retried once with the diagnostics in the prompt (`pipeline.remediation_attempts`, default 2) |
 | **Source-only edits** | Only `.java .kt .ts .tsx .js .jsx .py .go` files may be edited; dependency, build, CI, and config files and `.github/` are never touched |
-| **Atomic, idempotent PRs** | All changed files land in one commit via the Git Data API on a branch named `tailfix/<incident>-<content hash>`; a retry reuses the branch and returns the existing PR |
+| **Atomic, idempotent PRs** | All changed files land in one commit via the Git Data API on a deterministic branch per signature and attempt; a retry or restart reuses the branch and returns the existing PR |
 | **Multi-repo routing** | One tailfix instance can monitor N services, each mapped to a different repo via the `targets:` config list; GitHub Enterprise via `scm.base_url` |
 | **Docker Compose stack** | Loki + Promtail + Grafana + tailfix wired together; `docker compose up` starts everything |
 | **Hexagonal architecture** | Ports & adapters — swap out Loki, the LLM, or GitHub without touching business logic |
@@ -47,8 +51,11 @@ Loki error burst → sanitize → detect → triage → analyse → remediate �
 flowchart TD
     Loki["Loki\n(LogQL poll)"]
     Sanitize["Sanitize\n(redact secrets)"]
-    Detect["Burst Detector\n(sliding window)"]
-    Enrich["Enrich with Source\n(parse stacktrace → FetchFile)"]
+    Sign["Signature\n(stack trace → repo tree → hash)"]
+    Detect["Detector\n(per signature)"]
+    Dedup["Dedup\n(GitHub PRs/issues for the signature)"]
+    Enrich["Enrich with Source\n(in-repo frames → FetchFile)"]
+    Issue["GitHub issue\n(root cause + suggested action)"]
     Triage["LLM Triage\n(actionable? severity?)"]
     Skip["Skip\n(status line explains why)"]
     Analyse["LLM Root-Cause Analysis\n(root cause + affected files)"]
@@ -59,19 +66,21 @@ flowchart TD
     Terminal["Terminal status\n(detect → plan → fix → PR URL)"]
 
     Loki -->|log event| Sanitize
-    Sanitize --> Detect
-    Detect -->|threshold not crossed| Detect
-    Detect -->|incident fired| Enrich
+    Sanitize --> Sign
+    Sign --> Detect
+    Detect -->|incident fired| Dedup
+    Dedup -->|open PR/issue or ignored| Skip
+    Dedup -->|none, merged or closed| Enrich
     Enrich -->|source files attached| Triage
-    Triage -->|not actionable| Skip
+    Triage -->|not actionable| Issue
     Triage -->|actionable| Analyse
     Analyse --> Context
-    Context -->|no editable source files| Skip
+    Context -->|no editable source files| Issue
     Context --> Remediate
-    Remediate -->|empty edits: fix is not in source| Skip
+    Remediate -->|empty edits: fix is not in source| Issue
     Remediate --> Validate
     Validate -->|invalid / truncated: retry with diagnostics\nmax 2 attempts| Remediate
-    Validate -->|attempts exhausted| Skip
+    Validate -->|attempts exhausted| Issue
     Validate -->|valid| PR
     PR --> Terminal
 ```
@@ -82,22 +91,19 @@ flowchart TD
 
 2. **Sanitize** — Before the event enters the detector, `sanitizer.Redact` replaces sensitive values with `[REDACTED]`. Patterns covered: `key=value`, `"key": "value"`, `key: value`, and `Authorization: Bearer/Basic <token>`. Case-insensitive.
 
-3. **Detect** — Sliding-window detector accumulates events. It fires an `Incident` when either:
-   - error rate ≥ `error_rate_threshold` (default 50 %) with ≥ `min_events` events in the window, **or**
-   - critical-level burst ≥ `critical_burst_threshold` events in the window.
-   After firing, the window is cleared. The detector also populates `Incident.Pattern` (first line of the most recent error-level message, max 120 chars) and `Incident.Summary` (a count sentence). Raw log bodies are never forwarded to the LLM.
+3. **Sign** — The event is routed to its target repository (`targets:` or `scm.*`). The stack trace is parsed (error type + frames), each frame is resolved onto the repository's file list (fetched from GitHub, cached 10 min) by longest path-suffix match, and the signature is hashed from the service, the error type and the first in-repo frame's file and function — or, without a frame, from the first line with numbers, IDs, timestamps and addresses replaced by `<*>`. If the file list cannot be read, events are held and retried rather than signed differently.
 
-4. **Enrich with source** — The stacktrace parser scans all event messages and extracts up to 3 unique source file paths. For each frame, `FetchFile` retrieves the file content from GitHub via the Contents API (`GET /repos/{owner}/{repo}/contents/{path}?ref={branch}`). Missing files are skipped — enrichment never blocks the pipeline.
+4. **Detect, dedup and enrich** — The detector keeps a window per (repository, signature). When a signature reaches `detect.min_occurrences` within `detect.window`, tailfix waits `detect.collect_for` for more events, then checks GitHub (see [Deduplication](#deduplication)). If it proceeds, the in-repo files from the stack trace (up to 3) are fetched as context. `Incident.Pattern` (first line, ≤ 120 chars) and `Incident.Summary` are what the LLM sees of the logs — raw log bodies are never forwarded.
 
-5. **Triage** — LLM prompt asks: *is this actionable, what is the severity?* Uses a JSON Schema contract so the response is always valid JSON `{"actionable": bool, "severity": "low|medium|high|critical", "summary": "..."}`. Non-actionable incidents are skipped.
+5. **Triage** — LLM prompt asks: *is this actionable, what is the severity?* Uses a JSON Schema contract so the response is always valid JSON `{"actionable": bool, "severity": "low|medium|high|critical", "summary": "..."}`. Non-actionable incidents end with a "Not a code fix" issue.
 
 6. **Analyse** — LLM prompt includes severity, `Incident.Pattern`, `Incident.Summary`, and any fetched source files. Returns structured JSON `{"root_cause": "...", "affected_files": [...], "plan": "..."}`.
 
-7. **Remediate** — The editable context is the enriched files plus any `affected_files` that exist in the repo, restricted to source files (see [Security](#security)). If there is nothing editable, the incident is skipped and the root cause and plan are printed. The LLM returns `{"edits": [{"path", "old_text", "new_text"}], "pr_title", "pr_body"}`. An empty `edits` list means the fix is not a source change (e.g. a dependency version): no PR is opened and the root cause and plan are printed for a human.
+7. **Remediate** — The editable context is the enriched files plus any `affected_files` that exist in the repo, restricted to source files (see [Security](#security)). If there is nothing editable, a "Not a code fix" issue records the root cause and plan. The LLM returns `{"edits": [{"path", "old_text", "new_text"}], "pr_title", "pr_body"}`. An empty `edits` list means the fix is not a source change (e.g. a dependency version): instead of a PR, an issue records the root cause and plan for a human.
 
-8. **Validate** — Edits are applied in order to the fetched content. A patch is rejected if any `old_text` is missing or ambiguous, a path is not an editable, provided source file, nothing changes, or a changed `.go` file no longer parses (`go/parser`). Rejected, truncated (`stop_reason: max_tokens`), or unparseable responses are sent back to the LLM with the diagnostics, up to `pipeline.remediation_attempts` (default 2) calls in total.
+8. **Validate** — Edits are applied in order to the fetched content. A patch is rejected if any `old_text` is missing or ambiguous, a path is not an editable, provided source file, nothing changes, or a changed `.go` file no longer parses (`go/parser`). Rejected, truncated (`stop_reason: max_tokens`), or unparseable responses are sent back to the LLM with the diagnostics, up to `pipeline.remediation_attempts` (default 2) calls in total. When they are exhausted, a "No valid fix found" issue is opened.
 
-9. **Open PR** — The GitHub adapter creates one commit with all changed files via the Git Data API (tree → commit → ref) on branch `tailfix/<incident-id>-<content hash>` and opens a draft pull request against `base_branch`. If an open PR for that branch already exists (e.g. after a retry), it is returned instead of opening a duplicate.
+9. **Open PR** — Right before opening, GitHub is checked again for the signature. The GitHub adapter creates one commit with all changed files via the Git Data API (tree → commit → ref) on the configured branch (e.g. `bug/TAILFIX-3f9a1c-nullpointer-userservice-getuser`, `-2`, `-3` for later attempts) and opens a draft pull request against `base_branch` titled `[TAILFIX-3f9a1c] …`, labelled `tailfix`, with a hidden `<!-- tailfix:signature=… -->` marker. The branch name is deterministic, so a run interrupted by a restart resumes: an open PR on that branch is reused (and missing labels are added), and a leftover branch without a PR is force-updated.
 
 ---
 
@@ -206,7 +212,7 @@ export TAILFIX_GITHUB_TOKEN=github_pat_...
 
 ```
 INFO  tailfix started  ingest=loki llm=anthropic scm=github workers=3 max_pipelines=5
-🔴 Error detected: NullPointerException in com.example.UserService in api-gateway (75% error rate, 12 events)
+🔴 Error detected [3f9a1c]: java.lang.NullPointerException: user is null in api-gateway (12 occurrences)
 📋 Plan: add null check before dereferencing optional in UserService.getUser
 🔧 Working on fix...
 ✅ Done! Draft PR: https://github.com/myorg/api-gateway/pull/42
@@ -240,12 +246,11 @@ ingest:
 state:
   kind: memory            # memory | postgres (default: memory; postgres needs TAILFIX_DATABASE_URL)
 
-# ── Burst detection ───────────────────────────────────────────────────────────
+# ── Detection (per error signature) ───────────────────────────────────────────
 detect:
-  window: 60s             # sliding window size (default: 60s)
-  min_events: 5           # minimum events before thresholds are checked (default: 5)
-  error_rate_threshold: 0.5      # 0–1, fraction of events at level error/critical (default: 0.5)
-  critical_burst_threshold: 3    # absolute count of critical-level events (default: 3)
+  window: 5m              # per-signature sliding window (default: 5m)
+  min_occurrences: 1      # occurrences within window before tailfix reacts (default: 1)
+  collect_for: 30s        # then gather more events of that error (default: 30s)
 
 # ── LLM ───────────────────────────────────────────────────────────────────────
 llm:
@@ -289,6 +294,12 @@ scm:
   repo: my-service        # repository name; required for github
   base_branch: main
   base_url: ""            # default: https://api.github.com; set for GitHub Enterprise (applies to targets too)
+  branch_template: "{prefix}/{team}-{signature}-{slug}"   # must contain {signature}
+                          # variables: {prefix} {team} {signature} {slug} {service} {date}
+  branch_prefix: bug      # default: bug
+  team: TAILFIX           # ^[A-Z0-9-]+$, shown as [TEAM-3f9a1c] (default: TAILFIX)
+  label: tailfix          # on every tailfix PR and issue (default: tailfix)
+  ignore_label: tailfix:ignore   # put on any PR/issue of an error to silence it
 
 # ── Multi-repo routing ────────────────────────────────────────────────────────
 # Maps Loki service labels to individual repos.
@@ -308,7 +319,11 @@ targets:
     loki_auth:                                            # optional; inherits ingest.auth when omitted
       kind: bearer
       secret_env: EU_LOKI_TOKEN
+    team: PAY                                             # overrides scm.team → bug/PAY-…
+    # branch_prefix / branch_template / min_occurrences can be overridden the same way
 ```
+
+`detect.min_events`, `detect.error_rate_threshold` and `detect.critical_burst_threshold` were removed in phase 9; configs that still set them fail at startup.
 
 Unknown keys in `config.yaml` are rejected at startup, so typos and removed options fail loudly.
 
@@ -317,7 +332,7 @@ Unknown keys in `config.yaml` are rejected at startup, so typos and removed opti
 | Variable | Required | Description |
 |---|---|---|
 | `TAILFIX_ANTHROPIC_API_KEY` | when `llm.kind: anthropic` | Anthropic API key |
-| `TAILFIX_GITHUB_TOKEN` | when `scm.kind: github` or `targets:` is set | GitHub fine-grained token with Contents and Pull requests read & write on the target repos (organisations may require admin approval) |
+| `TAILFIX_GITHUB_TOKEN` | when `scm.kind: github` or `targets:` is set | GitHub fine-grained token with **Contents, Pull requests and Issues** read & write on the target repos (organisations may require admin approval) |
 | `TAILFIX_LOKI_PASSWORD` | when a Loki auth block has `kind: basic` | Loki password (Grafana Cloud: an access-policy token); `secret_env` picks another variable name |
 | `TAILFIX_LOKI_TOKEN` | when a Loki auth block has `kind: bearer` | Loki bearer token; `secret_env` picks another variable name |
 | `TAILFIX_DATABASE_URL` | when `state.kind: postgres` | PostgreSQL connection URL, e.g. `postgres://tailfix:…@db:5432/tailfix?sslmode=require` |
@@ -354,7 +369,7 @@ volumeMounts:
 
 tailfix keeps its own state in a `ports.StateStore`. GitHub remains the source of truth for anything about PRs; the store holds only what tailfix produces itself.
 
-- **What is stored (phase 8):** the Loki cursor per source (`ingest_cursors` table). Schema migrations are embedded in the binary and applied on startup.
+- **What is stored:** the Loki cursor per source (`ingest_cursors`), the PR/issue numbers per signature (`signature_items`), transient-failure backoffs (`signature_backoff`) and occurrence counts kept for 30 days (`signature_occurrences`). Schema migrations are embedded in the binary and applied on startup.
 - **`state.kind: memory`** (default) — nothing survives a restart; tailfix starts reading from "now" each time.
 - **`state.kind: postgres`** — set `TAILFIX_DATABASE_URL` (or `_FILE`). After a restart tailfix resumes from the stored cursor (at most `ingest.max_catchup` back), so errors logged while it was down are still processed. If the database is unset or unreachable at startup, tailfix exits with an error; if a cursor write fails later, it keeps reading with the in-memory cursor and logs the error.
 - **Multiple instances** — each Loki source is owned through a PostgreSQL advisory lock. A second instance with the same config waits and takes over when the first stops or loses its database connection.
@@ -406,17 +421,37 @@ Concurrency model:
 
 ## Stacktrace parsing
 
-The parser extracts up to **3 unique source file paths** from incident log messages.
+The parser returns the error type and the frames (function, file, line) of a trace; the frames are then resolved onto the repository's file list by **longest path-suffix match**.
 
-| Language | Input example | Resolved path |
-|---|---|---|
-| Java | `at com.example.service.UserService.getUser(UserService.java:42)` | `src/main/java/com/example/service/UserService.java` |
-| Kotlin | `at com.example.service.UserService.getUser(UserService.kt:42)` | `src/main/kotlin/com/example/service/UserService.kt` |
-| TypeScript / Node | `at handler (/app/src/services/UserService.ts:42:15)` | `src/services/UserService.ts` |
-| Go | `src/main.go:42 +0x1a8` | `src/main.go` |
-| Python | `File "src/services/user.py", line 42` | `src/services/user.py` |
+| Language | Frame example | Error type | Resolved (example repo) |
+|---|---|---|---|
+| Java | `at com.acme.user.UserService.findByUser(UserService.java:42)` | `NullPointerException` (root `Caused by` wins) | `services/user/src/main/java/com/acme/user/UserService.java` |
+| Kotlin | `at com.acme.orders.OrderRepo.save(OrderRepo.kt:12)` | `IllegalStateException` | `src/main/kotlin/com/acme/orders/OrderRepo.kt` |
+| TypeScript / Node | `at addItem (/app/src/cart.ts:12:5)` | `TypeError` | `src/cart.ts` |
+| Python | `File "/app/billing/charge.py", line 31, in charge` | `KeyError` | `billing/charge.py` |
+| Go | `main.(*Handler).ServeHTTP(...)` + `/app/internal/http/handler.go:42` | `nil pointer dereference` | `internal/http/handler.go` |
 
-Frames from `node_modules`, `vendor`, `site-packages`, and `.venv` are silently skipped. If a file cannot be fetched (404, network error, etc.) it is skipped — enrichment is best-effort and never blocks the pipeline.
+Frames under `node_modules`, `vendor`, `site-packages`, `.venv`, `/usr/local/go/` and similar are never "your code". A path that matches two repository files equally well is skipped. For repositories too large for one tree listing (GitHub truncates it), a path heuristic is used instead.
+
+---
+
+## Deduplication
+
+tailfix keeps no list of "known errors" of its own: every PR and issue it opens carries the `tailfix` label and a hidden `<!-- tailfix:signature=<16 hex> -->` marker, and the state store remembers the item numbers per signature. Before acting on an error, tailfix looks at that signature's items on GitHub:
+
+| Latest item for the signature | The error occurs again → tailfix |
+|---|---|
+| none | opens a PR (or an issue when it is not a code fix) |
+| open PR or open issue | skips — no LLM call |
+| merged PR | opens a new PR at once, branch suffix `-2`, `-3`, …, body starting "This error (TEAM-3f9a1c) occurred again after #42 was merged." |
+| PR closed without merging | the same — the error is still there, so a human should see it again |
+| closed issue | analyses again |
+| any item labelled `tailfix:ignore` | skips for good, until the label is removed |
+
+- Skips are cached for 5 minutes, so a flood of one error costs one GitHub lookup per 5 minutes.
+- LLM or GitHub outages do not open issues; the signature backs off for 1 hour.
+- With PostgreSQL, two tailfix instances never handle the same signature at once (advisory lock).
+- **Known limitation:** if someone removes the `tailfix` label from a PR *and* the state store has no record of it (e.g. `state.kind: memory` after a restart), tailfix no longer sees that PR.
 
 ---
 
@@ -506,6 +541,8 @@ open http://localhost:3000   # Loki is pre-configured as a datasource
 # 4. Tear down
 docker compose down -v
 ```
+
+The `tailfix` service has `stop_grace_period: 2m`, so a PR being opened when you run `docker compose stop` can finish (Docker's default is 10 s).
 
 The `postgres` service stores tailfix's state (named volume `postgres-data`); its password comes from `TAILFIX_POSTGRES_PASSWORD` in `.env` (default `tailfix` for local use only), and `docker-compose.yml` builds `TAILFIX_DATABASE_URL` from it.
 
@@ -597,7 +634,5 @@ tailfix/
 ## Roadmap
 
 - **Phase 8 — reliable ingest (delivered):** paginated, lossless Loki polling with lookback for late entries, Loki auth (`none` / `basic` / `bearer`, tenant), multiline stack-trace reassembly, format-agnostic level detection, PostgreSQL state store with a persistent cursor and standby instances, and `_FILE` secrets.
-- **Phase 9 — error signatures and PR dedup:** stack-trace parsing for Java, Kotlin, TypeScript, Python and Go mapped onto the repository tree; an error signature (service + error type + first in-repo frame) so one error produces one PR; detection per signature; dedup against GitHub (open PR → skip, merged/closed → new PR referencing the previous one, `tailfix:ignore` label to silence); a GitHub issue with the analysis when an error is not fixable in code; configurable branch names such as `bug/PAY-3f9a1c-nullpointer-findbyuser`.
+- **Phase 9 — error signatures and PR dedup (delivered):** stack-trace parsing for Java, Kotlin, TypeScript, Python and Go mapped onto the repository tree; error signatures; per-signature detection; GitHub-based dedup with `tailfix:ignore`; issues when an error is not fixable in code; configurable branch names; restart-safe PR creation.
 - **Phase 10 — CI feedback loop:** watch CI on the draft PR via the GitHub Checks API; when CI fails, feed the failure back to the LLM and push a follow-up commit (bounded attempts), or comment on the PR when giving up.
-
-Until phase 9 ships, a long outage can produce several draft PRs for the same error, and incident IDs restart on every process restart.

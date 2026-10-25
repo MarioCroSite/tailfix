@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"net/http/httptest"
+	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,17 +15,25 @@ import (
 )
 
 type e2eEnv struct {
+	loki   *fakeLoki
 	llm    *fakeAnthropic
 	github *fakeGitHub
 	cancel context.CancelFunc
 	done   chan error
 }
 
-// startE2E runs app.Run against fake Loki, Anthropic and GitHub servers.
+// startE2E runs app.Run against fake Loki, Anthropic and GitHub servers, with
+// one burst of the UserService NPE queued.
 func startE2E(t *testing.T, patches ...patchReply) *e2eEnv {
 	t.Helper()
-	loki := httptest.NewServer(&fakeLoki{})
-	llm := &fakeAnthropic{patches: patches}
+	return startE2EWith(t, &fakeAnthropic{patches: patches})
+}
+
+func startE2EWith(t *testing.T, llm *fakeAnthropic) *e2eEnv {
+	t.Helper()
+	lokiFake := &fakeLoki{}
+	lokiFake.queue(e2eStackTrace, 5)
+	loki := httptest.NewServer(lokiFake)
 	llmSrv := httptest.NewServer(llm)
 	gh := newFakeGitHub()
 	ghSrv := httptest.NewServer(gh)
@@ -37,8 +47,10 @@ ingest:
   url: %s
   query: '{service="user-service"}'
   poll_interval: 50ms
+  delay: 0s
 detect:
-  min_events: 3
+  min_occurrences: 1
+  collect_for: 0s
 llm:
   kind: anthropic
   base_url: %s
@@ -54,7 +66,7 @@ resilience:
 `, loki.URL, llmSrv.URL, ghSrv.URL))
 
 	ctx, cancel := context.WithCancel(context.Background())
-	env := &e2eEnv{llm: llm, github: gh, cancel: cancel, done: make(chan error, 1)}
+	env := &e2eEnv{loki: lokiFake, llm: llm, github: gh, cancel: cancel, done: make(chan error, 1)}
 	go func() { env.done <- app.Run(ctx, cfgPath) }()
 	return env
 }
@@ -74,10 +86,24 @@ func (e *e2eEnv) waitForPR(t *testing.T) {
 	t.Helper()
 	select {
 	case <-e.github.prOpened:
-	case <-time.After(5 * time.Second):
+	case <-time.After(8 * time.Second):
 		t.Fatal("no draft PR was opened")
 	}
 }
+
+func (e *e2eEnv) waitForIssue(t *testing.T) {
+	t.Helper()
+	select {
+	case <-e.github.issueOpened:
+	case <-time.After(8 * time.Second):
+		t.Fatal("no issue was opened")
+	}
+}
+
+// settle gives the dispatcher a few ticks to act on newly queued events.
+func settle() { time.Sleep(3 * time.Second) }
+
+var markerRe = regexp.MustCompile(`<!-- tailfix:signature=[0-9a-f]{16} -->$`)
 
 const (
 	validOld = "return user.getName();"
@@ -110,12 +136,86 @@ func TestE2ERepairsInvalidEditThenOpensPR(t *testing.T) {
 
 func TestE2ETruncatedTwiceOpensNoPR(t *testing.T) {
 	env := startE2E(t, patchReply{truncated: true})
-	require.Eventually(t, func() bool { return env.llm.callCount("Patch") == 2 }, 5*time.Second, 10*time.Millisecond)
-	time.Sleep(300 * time.Millisecond)
+	env.waitForIssue(t)
 	env.stop(t)
 
 	treeCalls, _, prs := env.github.snapshot()
 	assert.Zero(t, treeCalls)
 	assert.Empty(t, prs)
 	assert.Equal(t, 2, env.llm.callCount("Patch"))
+	issues := env.github.issues()
+	require.Len(t, issues, 1)
+	assert.Contains(t, issues[0].title, "No valid fix found: ")
+}
+
+func TestE2ETwoDistinctErrorsTwoPRs(t *testing.T) {
+	env := startE2E(t)
+	env.loki.queue(e2eOrderTrace, 1)
+	env.waitForPR(t)
+	env.waitForPR(t)
+	env.stop(t)
+
+	_, _, prs := env.github.snapshot()
+	require.Len(t, prs, 2)
+	heads := []string{prs[0]["head"].(string), prs[1]["head"].(string)}
+	assert.ElementsMatch(t, []bool{true, true}, []bool{
+		regexp.MustCompile(`^bug/TAILFIX-[0-9a-f]{6}-nullpointer-userservice-getuser$`).MatchString(heads[0]) ||
+			regexp.MustCompile(`^bug/TAILFIX-[0-9a-f]{6}-nullpointer-userservice-getuser$`).MatchString(heads[1]),
+		regexp.MustCompile(`^bug/TAILFIX-[0-9a-f]{6}-nullpointer-orderservice-place$`).MatchString(heads[0]) ||
+			regexp.MustCompile(`^bug/TAILFIX-[0-9a-f]{6}-nullpointer-orderservice-place$`).MatchString(heads[1]),
+	}, "%v", heads)
+	for _, pr := range prs {
+		assert.Contains(t, pr["labels"], "tailfix")
+		assert.Regexp(t, markerRe, pr["body"])
+		assert.Regexp(t, `^\[TAILFIX-[0-9a-f]{6}\] fix: `, pr["title"])
+	}
+}
+
+func TestE2ERecurrenceWhileOpenSkipsLLM(t *testing.T) {
+	env := startE2E(t)
+	env.waitForPR(t)
+	triage := env.llm.callCount("TriageResult")
+
+	env.loki.queue(e2eStackTrace, 3)
+	settle()
+	env.stop(t)
+
+	assert.Equal(t, triage, env.llm.callCount("TriageResult"), "an open PR means no new LLM run")
+	_, _, prs := env.github.snapshot()
+	assert.Len(t, prs, 1)
+}
+
+func TestE2EAfterMergeOpensSecondPR(t *testing.T) {
+	env := startE2E(t)
+	env.waitForPR(t)
+	_, _, prs := env.github.snapshot()
+	require.Len(t, prs, 1)
+	first := prs[0]["head"].(string)
+	env.github.markMerged(1)
+
+	env.loki.queue(e2eStackTrace, 1)
+	env.waitForPR(t)
+	env.stop(t)
+
+	_, _, prs = env.github.snapshot()
+	require.Len(t, prs, 2)
+	assert.Equal(t, first+"-2", prs[1]["head"])
+	short := strings.TrimPrefix(first, "bug/TAILFIX-")[:6]
+	assert.True(t, strings.HasPrefix(prs[1]["body"].(string), "This error (TAILFIX-"+short+") occurred again after #1 was merged."), prs[1]["body"])
+}
+
+func TestE2ENotActionableOpensIssue(t *testing.T) {
+	env := startE2EWith(t, &fakeAnthropic{notActionable: true})
+	env.waitForIssue(t)
+	env.loki.queue(e2eStackTrace, 2)
+	settle()
+	env.stop(t)
+
+	issues := env.github.issues()
+	require.Len(t, issues, 1, "an open issue dedups like an open PR")
+	assert.Regexp(t, `^\[TAILFIX-[0-9a-f]{6}\] Not a code fix: `, issues[0].title)
+	assert.Contains(t, issues[0].labels, "tailfix")
+	assert.Regexp(t, markerRe, issues[0].body)
+	_, _, prs := env.github.snapshot()
+	assert.Empty(t, prs)
 }

@@ -4,21 +4,117 @@ package memory
 
 import (
 	"context"
+	"sort"
 	"sync"
 	"time"
 
+	"tailfix/internal/domain"
 	"tailfix/internal/ports"
 )
 
 // Store is a mutex-guarded in-memory state store.
 type Store struct {
-	mu      sync.Mutex
-	cursors map[string]time.Time
-	locks   map[string]chan struct{}
+	mu          sync.Mutex
+	cursors     map[string]time.Time
+	locks       map[string]chan struct{}
+	items       map[sigKey]map[int]domain.ItemRef
+	backoff     map[sigKey]time.Time
+	occurrences map[sigKey]occurrence
+	sigLocks    map[sigKey]bool
+}
+
+type sigKey struct{ repo, sig string }
+
+type occurrence struct {
+	first, last time.Time
+	total       int64
 }
 
 func New() *Store {
-	return &Store{cursors: map[string]time.Time{}, locks: map[string]chan struct{}{}}
+	return &Store{
+		cursors: map[string]time.Time{}, locks: map[string]chan struct{}{},
+		items: map[sigKey]map[int]domain.ItemRef{}, backoff: map[sigKey]time.Time{},
+		occurrences: map[sigKey]occurrence{}, sigLocks: map[sigKey]bool{},
+	}
+}
+
+func (s *Store) RecordItem(_ context.Context, repo, sig string, item domain.ItemRef) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	k := sigKey{repo, sig}
+	if s.items[k] == nil {
+		s.items[k] = map[int]domain.ItemRef{}
+	}
+	s.items[k][item.Number] = item
+	return nil
+}
+
+func (s *Store) Items(_ context.Context, repo, sig string) ([]domain.ItemRef, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []domain.ItemRef
+	for _, it := range s.items[sigKey{repo, sig}] {
+		out = append(out, it)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Number < out[j].Number })
+	return out, nil
+}
+
+func (s *Store) SetBackoff(_ context.Context, repo, sig string, until time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.backoff[sigKey{repo, sig}] = until
+	return nil
+}
+
+func (s *Store) Backoff(_ context.Context, repo, sig string) (time.Time, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	until, ok := s.backoff[sigKey{repo, sig}]
+	return until, ok, nil
+}
+
+func (s *Store) RecordOccurrences(_ context.Context, repo, sig string, n int, at time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	k := sigKey{repo, sig}
+	o, ok := s.occurrences[k]
+	if !ok {
+		o.first = at
+	}
+	o.last = at
+	o.total += int64(n)
+	s.occurrences[k] = o
+	return nil
+}
+
+func (s *Store) PruneOccurrences(_ context.Context, before time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for k, o := range s.occurrences {
+		if o.last.Before(before) {
+			delete(s.occurrences, k)
+		}
+	}
+	return nil
+}
+
+func (s *Store) TryLockSignature(_ context.Context, repo, sig string) (func(), bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	k := sigKey{repo, sig}
+	if s.sigLocks[k] {
+		return nil, false, nil
+	}
+	s.sigLocks[k] = true
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.mu.Lock()
+			delete(s.sigLocks, k)
+			s.mu.Unlock()
+		})
+	}, true, nil
 }
 
 func (s *Store) LoadCursor(_ context.Context, source string) (time.Time, bool, error) {

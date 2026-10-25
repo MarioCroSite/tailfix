@@ -1,3 +1,5 @@
+// Package detect turns a stream of error events into incidents, one per
+// distinct error signature and target repository.
 package detect
 
 import (
@@ -7,123 +9,171 @@ import (
 	"time"
 
 	"tailfix/internal/domain"
+	"tailfix/internal/signature"
+)
+
+const (
+	defaultMaxEvents = 20
+	maxPatternRunes  = 120
+	// maxWindowEvents bounds memory for a signature that floods the window.
+	maxWindowEvents = 1000
 )
 
 type Config struct {
-	Window                 time.Duration
-	MinEvents              int
-	ErrorRateThreshold     float64
-	CriticalBurstThreshold int
+	Window     time.Duration // per-signature sliding window
+	CollectFor time.Duration // delay between reaching the threshold and firing
+	MaxEvents  int           // events kept on an incident (default 20)
 }
 
-func DefaultConfig() Config {
-	return Config{
-		Window:                 60 * time.Second,
-		MinEvents:              5,
-		ErrorRateThreshold:     0.5,
-		CriticalBurstThreshold: 3,
-	}
+// Key identifies one error in one repository.
+type Key struct {
+	Repo      string
+	Signature string
 }
 
+type state struct {
+	sig             signature.Signature
+	service         string
+	events          []domain.LogEvent // within Window of the newest event
+	occurrences     int               // since the previous incident was built
+	lastEvent       time.Time
+	readyAt         time.Time // zero = threshold not reached
+	held            bool      // a pipeline is running for this key
+	suppressedUntil time.Time
+}
+
+// Detector groups error events by Key. It is safe for concurrent use.
 type Detector struct {
-	cfg    Config
-	mu     sync.Mutex
-	events []domain.LogEvent
-	seq    int
+	cfg  Config
+	mu   sync.Mutex
+	keys map[Key]*state
 }
 
 func New(cfg Config) *Detector {
-	return &Detector{cfg: cfg}
+	if cfg.MaxEvents <= 0 {
+		cfg.MaxEvents = defaultMaxEvents
+	}
+	return &Detector{cfg: cfg, keys: map[Key]*state{}}
 }
 
-// Add appends a log event and returns (Incident, true) if a threshold is crossed.
-// The window is reset after firing to avoid re-triggering on the same burst.
-func (d *Detector) Add(e domain.LogEvent) (domain.Incident, bool) {
+// Add records an error event. Once minOccurrences events of k fall within
+// the window, k fires CollectFor later unless it is held or suppressed.
+func (d *Detector) Add(k Key, minOccurrences int, sig signature.Signature, e domain.LogEvent) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-
+	st := d.keys[k]
+	if st == nil {
+		st = &state{}
+		d.keys[k] = st
+	}
+	st.sig, st.service = sig, e.Service
+	st.occurrences++
+	st.lastEvent = e.Timestamp
+	st.events = append(st.events, e)
 	cutoff := e.Timestamp.Add(-d.cfg.Window)
-
-	d.events = append(d.events, e)
-
-	kept := d.events[:0]
-	for _, ev := range d.events {
+	kept := st.events[:0]
+	for _, ev := range st.events {
 		if !ev.Timestamp.Before(cutoff) {
 			kept = append(kept, ev)
 		}
 	}
-	d.events = kept
-
-	if len(d.events) < d.cfg.MinEvents {
-		return domain.Incident{}, false
+	if len(kept) > maxWindowEvents {
+		kept = kept[len(kept)-maxWindowEvents:]
 	}
+	st.events = kept
 
-	errCount := 0
-	critCount := 0
-	for _, ev := range d.events {
-		if ev.Level == "error" || ev.Level == "critical" {
-			errCount++
+	if st.held || !st.readyAt.IsZero() || e.Timestamp.Before(st.suppressedUntil) {
+		return
+	}
+	if len(st.events) >= minOccurrences {
+		st.readyAt = e.Timestamp.Add(d.cfg.CollectFor)
+	}
+}
+
+// Due returns the incidents ready at now and holds their keys until Release.
+// It also evicts keys idle for longer than the window.
+func (d *Detector) Due(now time.Time) []domain.Incident {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var out []domain.Incident
+	for k, st := range d.keys {
+		switch {
+		case st.held:
+		case !st.readyAt.IsZero() && !now.Before(st.readyAt):
+			out = append(out, d.build(k, st, now))
+			st.held = true
+			st.readyAt = time.Time{}
+			st.occurrences = 0
+			st.events = nil
+		case st.readyAt.IsZero() && now.Sub(st.lastEvent) > d.cfg.Window && !now.Before(st.suppressedUntil):
+			delete(d.keys, k)
 		}
-		if ev.Level == "critical" {
-			critCount++
-		}
 	}
+	return out
+}
 
-	errorRate := float64(errCount) / float64(len(d.events))
-	if errorRate < d.cfg.ErrorRateThreshold && critCount < d.cfg.CriticalBurstThreshold {
-		return domain.Incident{}, false
+// Release ends the hold on k; it may fire again from until onwards.
+func (d *Detector) Release(k Key, until time.Time) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if st := d.keys[k]; st != nil {
+		st.held = false
+		st.suppressedUntil = until
 	}
+}
 
-	d.seq++
+// Len reports how many keys are tracked.
+func (d *Detector) Len() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return len(d.keys)
+}
+
+func (d *Detector) build(k Key, st *state, now time.Time) domain.Incident {
+	events := st.events
+	if len(events) > d.cfg.MaxEvents {
+		events = events[len(events)-d.cfg.MaxEvents:]
+	}
+	events = append([]domain.LogEvent(nil), events...)
+	errType := st.sig.ErrorType
+	if errType == "" {
+		errType = "error"
+	}
+	location := ""
+	if st.sig.File != "" {
+		location = st.sig.File + ":" + st.sig.Function
+	}
 	inc := domain.Incident{
-		ID:        fmt.Sprintf("inc-%d", d.seq),
-		Service:   e.Service,
-		StartedAt: d.events[0].Timestamp,
-		Events:    append([]domain.LogEvent{}, d.events...),
-		ErrorRate: errorRate,
-		Pattern:   extractPattern(d.events),
-		Summary:   fmt.Sprintf("%d events in %s (%.0f%% errors)", len(d.events), e.Service, errorRate*100),
+		ID:             signature.IncidentID(st.sig, now),
+		Service:        st.service,
+		Events:         events,
+		Summary:        fmt.Sprintf("%d occurrences of %s in %s", st.occurrences, errType, st.service),
+		Repo:           k.Repo,
+		Signature:      st.sig.Key,
+		SignatureShort: st.sig.Short,
+		Slug:           st.sig.Slug,
+		ErrorType:      st.sig.ErrorType,
+		Location:       location,
+		Occurrences:    st.occurrences,
+		Frames:         append([]string(nil), st.sig.Frames...),
 	}
-
-	d.events = d.events[:0]
-	return inc, true
+	if len(events) > 0 {
+		inc.StartedAt = events[0].Timestamp
+		inc.Pattern = firstLine(events[len(events)-1].Message)
+	}
+	if inc.Pattern == "" {
+		inc.Pattern = "unknown error pattern"
+	}
+	return inc
 }
 
-const maxPatternRunes = 120
-
-// extractPattern returns the first line of the most recent error-level message
-// (falling back to the most recent non-empty message), capped at 120 runes.
-// This is the safe synthetic signal sent to the LLM instead of raw log bodies.
-func extractPattern(events []domain.LogEvent) string {
-	if p := latestFirstLine(events, isErrorLevel); p != "" {
-		return p
+func firstLine(msg string) string {
+	msg = strings.TrimSpace(msg)
+	if i := strings.IndexByte(msg, '\n'); i > 0 {
+		msg = strings.TrimSpace(msg[:i])
 	}
-	if p := latestFirstLine(events, func(string) bool { return true }); p != "" {
-		return p
+	if r := []rune(msg); len(r) > maxPatternRunes {
+		msg = string(r[:maxPatternRunes])
 	}
-	return "unknown error pattern"
-}
-
-func isErrorLevel(level string) bool {
-	return level == "error" || level == "critical"
-}
-
-func latestFirstLine(events []domain.LogEvent, levelOK func(string) bool) string {
-	for i := len(events) - 1; i >= 0; i-- {
-		if !levelOK(events[i].Level) {
-			continue
-		}
-		msg := strings.TrimSpace(events[i].Message)
-		if msg == "" {
-			continue
-		}
-		if idx := strings.IndexByte(msg, '\n'); idx > 0 {
-			msg = strings.TrimSpace(msg[:idx])
-		}
-		if runes := []rune(msg); len(runes) > maxPatternRunes {
-			msg = string(runes[:maxPatternRunes])
-		}
-		return msg
-	}
-	return ""
+	return msg
 }

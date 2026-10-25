@@ -2,114 +2,41 @@ package app
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/json"
-	"net/http"
-	"net/http/httptest"
-	"strings"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
-	"tailfix/internal/adapters/scm/github"
-	"tailfix/internal/domain"
-	"tailfix/internal/ports"
 )
 
-func TestEnrichWithSource(t *testing.T) {
-	const javaFrame = "at com.example.UserService.getUser(UserService.java:42)"
-	const expectedPath = "src/main/java/com/example/UserService.java"
-	const fileContent = "source code here"
+type countingFetcher struct {
+	files map[string]string
+	calls []string
+}
 
-	tests := []struct {
-		name        string
-		message     string
-		fetcherFn   func(serverURL string) ports.FileFetcher
-		wantLen     int
-		wantPath    string
-		wantContent string
-	}{
-		{
-			name:    "fetcher nil",
-			message: javaFrame,
-			fetcherFn: func(_ string) ports.FileFetcher {
-				return nil
-			},
-			wantLen: 0,
-		},
-		{
-			name:    "frame found",
-			message: javaFrame,
-			fetcherFn: func(serverURL string) ports.FileFetcher {
-				return github.NewWithBaseURL(github.Config{
-					Token:      "test-token",
-					Owner:      "owner",
-					Repo:       "repo",
-					BaseBranch: "main",
-				}, serverURL)
-			},
-			wantLen:     1,
-			wantPath:    expectedPath,
-			wantContent: fileContent,
-		},
-		{
-			name:    "frame 404",
-			message: javaFrame,
-			fetcherFn: func(serverURL string) ports.FileFetcher {
-				return github.NewWithBaseURL(github.Config{
-					Token:      "test-token",
-					Owner:      "owner",
-					Repo:       "repo",
-					BaseBranch: "main",
-				}, serverURL)
-			},
-			wantLen: 0,
-		},
+func (c *countingFetcher) FetchFile(_ context.Context, path string) (string, error) {
+	c.calls = append(c.calls, path)
+	if content, ok := c.files[path]; ok {
+		return content, nil
 	}
+	return "", errors.New("not found")
+}
 
-	foundServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.Contains(r.URL.Path, "UserService.java") {
-			resp := map[string]string{
-				"encoding": "base64",
-				"content":  base64.StdEncoding.EncodeToString([]byte(fileContent)),
-			}
-			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(resp)
-			return
-		}
-		http.NotFound(w, r)
-	}))
-	defer foundServer.Close()
+func TestEnrichNilFetcher(t *testing.T) {
+	assert.Nil(t, enrich(context.Background(), []string{"a.go"}, nil))
+}
 
-	notFoundServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.NotFound(w, r)
-	}))
-	defer notFoundServer.Close()
+func TestEnrichFetchesResolvedFramesSkippingMisses(t *testing.T) {
+	f := &countingFetcher{files: map[string]string{"src/A.java": "class A {}", "src/C.java": "class C {}"}}
+	got := enrich(context.Background(), []string{"src/A.java", "src/B.java", "src/C.java"}, f)
+	assert.Len(t, got, 2)
+	assert.Equal(t, "src/A.java", got[0].Path)
+	assert.Equal(t, "class C {}", got[1].Content)
+}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var serverURL string
-			switch tt.name {
-			case "frame found":
-				serverURL = foundServer.URL
-			default:
-				serverURL = notFoundServer.URL
-			}
-
-			fetcher := tt.fetcherFn(serverURL)
-			inc := domain.Incident{
-				Events: []domain.LogEvent{
-					{Message: tt.message},
-				},
-			}
-
-			result := enrichWithSource(context.Background(), inc, fetcher)
-
-			require.Len(t, result.SourceFiles, tt.wantLen)
-			if tt.wantLen > 0 {
-				assert.Equal(t, tt.wantPath, result.SourceFiles[0].Path)
-				assert.Equal(t, tt.wantContent, result.SourceFiles[0].Content)
-			}
-		})
-	}
+func TestEnrichCapsFiles(t *testing.T) {
+	files := map[string]string{"a": "1", "b": "2", "c": "3", "d": "4"}
+	f := &countingFetcher{files: files}
+	got := enrich(context.Background(), []string{"a", "b", "c", "d"}, f)
+	assert.Len(t, got, maxEnrichFiles)
+	assert.Len(t, f.calls, maxEnrichFiles, "stops fetching once the cap is reached")
 }

@@ -55,6 +55,8 @@ services:
 
   tailfix:
     build: .
+    # Let in-flight LLM+GitHub runs finish on shutdown (Docker's default is 10 s).
+    stop_grace_period: 2m
     volumes:
       - ./docker/tailfix/config.yaml:/config.yaml:ro
     environment:

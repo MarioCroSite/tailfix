@@ -7,5 +7,5 @@ import (
 )
 
 type PRTarget interface {
-	OpenDraftPR(ctx context.Context, cs domain.ChangeSet) (prURL string, err error)
+	OpenDraftPR(ctx context.Context, cs domain.ChangeSet) (domain.ItemRef, error)
 }

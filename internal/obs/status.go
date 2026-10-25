@@ -25,8 +25,8 @@ func NewStatusPrinterTo(w io.Writer) *StatusPrinter {
 }
 
 func (s *StatusPrinter) Detected(inc domain.Incident) {
-	fmt.Fprintf(s.w, "🔴 Error detected: %s in %s (%.0f%% error rate, %d events)\n",
-		inc.Pattern, inc.Service, inc.ErrorRate*100, len(inc.Events))
+	fmt.Fprintf(s.w, "🔴 Error detected [%s]: %s in %s (%d occurrences)\n",
+		inc.SignatureShort, inc.Pattern, inc.Service, inc.Occurrences)
 }
 
 func (s *StatusPrinter) Planned(plan string) {

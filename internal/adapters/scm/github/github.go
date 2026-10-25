@@ -3,9 +3,7 @@ package github
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -13,7 +11,9 @@ import (
 	"net/url"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -38,7 +38,10 @@ type PROpener struct {
 	baseURL       string
 	client        *http.Client
 	fetchExecutor *resilience.Executor[string]
-	prExecutor    *resilience.Executor[string]
+	prExecutor    *resilience.Executor[domain.ItemRef]
+
+	labelsMu sync.Mutex
+	labelsOK map[string]bool // labels known to exist in the repo
 }
 
 func New(cfg Config) (*PROpener, error) {
@@ -79,14 +82,14 @@ func NewWithBaseURL(cfg Config, baseURL string) *PROpener {
 // maintains independent circuit-breaker and rate-limiter state.
 func (o *PROpener) WithResilience(cfg resilience.Config) *PROpener {
 	o.fetchExecutor = resilience.NewExecutor[string](cfg)
-	o.prExecutor = resilience.NewExecutor[string](cfg)
+	o.prExecutor = resilience.NewExecutor[domain.ItemRef](cfg)
 	return o
 }
 
 // OpenDraftPR wraps doOpenDraftPR with the configured resilience policies.
-func (o *PROpener) OpenDraftPR(ctx context.Context, cs domain.ChangeSet) (string, error) {
+func (o *PROpener) OpenDraftPR(ctx context.Context, cs domain.ChangeSet) (domain.ItemRef, error) {
 	if o.prExecutor != nil {
-		return o.prExecutor.Execute(ctx, func(ctx context.Context) (string, error) {
+		return o.prExecutor.Execute(ctx, func(ctx context.Context) (domain.ItemRef, error) {
 			return o.doOpenDraftPR(ctx, cs)
 		})
 	}
@@ -94,19 +97,30 @@ func (o *PROpener) OpenDraftPR(ctx context.Context, cs domain.ChangeSet) (string
 }
 
 // doOpenDraftPR commits all files as one commit via the Git Data API and opens
-// a draft PR. The branch name is derived from the incident and the content, so
-// a retried call reuses the branch and returns the PR it already opened.
-func (o *PROpener) doOpenDraftPR(ctx context.Context, cs domain.ChangeSet) (string, error) {
+// a draft PR on cs.Branch. The branch name is deterministic per signature and
+// attempt, so a run interrupted by a restart resumes instead of duplicating:
+// an existing open PR is returned (with any missing labels added), and a
+// leftover branch without a PR is force-updated.
+func (o *PROpener) doOpenDraftPR(ctx context.Context, cs domain.ChangeSet) (domain.ItemRef, error) {
 	for p, content := range cs.Files {
 		// Content is sent inline as JSON, which would replace invalid bytes with U+FFFD.
 		if !utf8.ValidString(content) {
-			return "", fmt.Errorf("github: %s is not valid UTF-8", p)
+			return domain.ItemRef{}, fmt.Errorf("github: %s is not valid UTF-8", p)
 		}
 	}
-	branch := branchName(cs)
+	if cs.Branch == "" {
+		return domain.ItemRef{}, fmt.Errorf("github: change set has no branch")
+	}
 
-	if prURL, err := o.findOpenPR(ctx, branch); err != nil || prURL != "" {
-		return prURL, err
+	if pr, labels, found, err := o.findOpenPR(ctx, cs.Branch); err != nil {
+		return domain.ItemRef{}, err
+	} else if found {
+		if missing := missingLabels(cs.Labels, labels); len(missing) > 0 {
+			if err := o.addLabels(ctx, pr.Number, missing); err != nil {
+				return domain.ItemRef{}, err
+			}
+		}
+		return pr, nil
 	}
 
 	var ref struct {
@@ -115,7 +129,7 @@ func (o *PROpener) doOpenDraftPR(ctx context.Context, cs domain.ChangeSet) (stri
 		} `json:"object"`
 	}
 	if _, err := o.doJSON(ctx, "get base ref", http.MethodGet, o.repoURL("git", "ref", "heads", o.cfg.BaseBranch), nil, &ref, http.StatusOK); err != nil {
-		return "", err
+		return domain.ItemRef{}, err
 	}
 	baseSHA := ref.Object.SHA
 
@@ -125,7 +139,7 @@ func (o *PROpener) doOpenDraftPR(ctx context.Context, cs domain.ChangeSet) (stri
 		} `json:"tree"`
 	}
 	if _, err := o.doJSON(ctx, "get base commit", http.MethodGet, o.repoURL("git", "commits", baseSHA), nil, &baseCommit, http.StatusOK); err != nil {
-		return "", err
+		return domain.ItemRef{}, err
 	}
 
 	paths := sortedPaths(cs.Files)
@@ -138,7 +152,7 @@ func (o *PROpener) doOpenDraftPR(ctx context.Context, cs domain.ChangeSet) (stri
 	}
 	if _, err := o.doJSON(ctx, "create tree", http.MethodPost, o.repoURL("git", "trees"),
 		map[string]any{"base_tree": baseCommit.Tree.SHA, "tree": entries}, &tree, http.StatusCreated); err != nil {
-		return "", err
+		return domain.ItemRef{}, err
 	}
 
 	var commit struct {
@@ -146,54 +160,228 @@ func (o *PROpener) doOpenDraftPR(ctx context.Context, cs domain.ChangeSet) (stri
 	}
 	if _, err := o.doJSON(ctx, "create commit", http.MethodPost, o.repoURL("git", "commits"),
 		map[string]any{"message": cs.PRTitle, "tree": tree.SHA, "parents": []string{baseSHA}}, &commit, http.StatusCreated); err != nil {
-		return "", err
+		return domain.ItemRef{}, err
 	}
 
-	// 422 means the branch exists already — same name means same content, from an earlier attempt.
-	if _, err := o.doJSON(ctx, "create ref", http.MethodPost, o.repoURL("git", "refs"),
-		map[string]string{"ref": "refs/heads/" + branch, "sha": commit.SHA}, nil, http.StatusCreated, http.StatusUnprocessableEntity); err != nil {
-		return "", err
+	status, err := o.doJSON(ctx, "create ref", http.MethodPost, o.repoURL("git", "refs"),
+		map[string]string{"ref": "refs/heads/" + cs.Branch, "sha": commit.SHA}, nil, http.StatusCreated, http.StatusUnprocessableEntity)
+	if err != nil {
+		return domain.ItemRef{}, err
+	}
+	if status == http.StatusUnprocessableEntity {
+		// The branch is left over from an interrupted run of this signature
+		// and attempt; it belongs to tailfix, so point it at the new commit.
+		if _, err := o.doJSON(ctx, "update ref", http.MethodPatch, o.repoURL("git", "refs", "heads", cs.Branch),
+			map[string]any{"sha": commit.SHA, "force": true}, nil, http.StatusOK); err != nil {
+			return domain.ItemRef{}, err
+		}
 	}
 
 	var pr struct {
 		HTMLURL string `json:"html_url"`
+		Number  int    `json:"number"`
 	}
-	status, err := o.doJSON(ctx, "create PR", http.MethodPost, o.repoURL("pulls"), map[string]any{
+	status, err = o.doJSON(ctx, "create PR", http.MethodPost, o.repoURL("pulls"), map[string]any{
 		"title": cs.PRTitle,
 		"body":  cs.PRBody,
-		"head":  branch,
+		"head":  cs.Branch,
 		"base":  o.cfg.BaseBranch,
 		"draft": true,
 	}, &pr, http.StatusCreated, http.StatusUnprocessableEntity)
 	if err != nil {
-		return "", err
+		return domain.ItemRef{}, err
 	}
+	ref2 := domain.ItemRef{Number: pr.Number, URL: pr.HTMLURL, IsPR: true}
 	if status == http.StatusUnprocessableEntity {
-		prURL, findErr := o.findOpenPR(ctx, branch)
+		existing, _, found, findErr := o.findOpenPR(ctx, cs.Branch)
 		if findErr != nil {
-			return "", findErr
+			return domain.ItemRef{}, findErr
 		}
-		if prURL == "" {
-			return "", &resilience.HTTPError{Op: "github create PR", StatusCode: status}
+		if !found {
+			return domain.ItemRef{}, &resilience.HTTPError{Op: "github create PR", StatusCode: status}
 		}
-		return prURL, nil
+		ref2 = existing
 	}
-	return pr.HTMLURL, nil
+	if len(cs.Labels) > 0 {
+		if err := o.addLabels(ctx, ref2.Number, cs.Labels); err != nil {
+			return domain.ItemRef{}, err
+		}
+	}
+	return ref2, nil
 }
 
-// findOpenPR returns the URL of an open PR whose head is branch, or "".
-func (o *PROpener) findOpenPR(ctx context.Context, branch string) (string, error) {
+// findOpenPR returns the open PR whose head is branch, with its label names.
+func (o *PROpener) findOpenPR(ctx context.Context, branch string) (domain.ItemRef, []string, bool, error) {
 	q := url.Values{"head": {o.cfg.Owner + ":" + branch}, "state": {"open"}}
 	var prs []struct {
-		HTMLURL string `json:"html_url"`
+		HTMLURL string      `json:"html_url"`
+		Number  int         `json:"number"`
+		Labels  []labelJSON `json:"labels"`
 	}
 	if _, err := o.doJSON(ctx, "list PRs", http.MethodGet, o.repoURL("pulls")+"?"+q.Encode(), nil, &prs, http.StatusOK); err != nil {
-		return "", err
+		return domain.ItemRef{}, nil, false, err
 	}
 	if len(prs) == 0 {
-		return "", nil
+		return domain.ItemRef{}, nil, false, nil
 	}
-	return prs[0].HTMLURL, nil
+	return domain.ItemRef{Number: prs[0].Number, URL: prs[0].HTMLURL, IsPR: true}, labelNames(prs[0].Labels), true, nil
+}
+
+type labelJSON struct {
+	Name string `json:"name"`
+}
+
+func labelNames(ls []labelJSON) []string {
+	out := make([]string, 0, len(ls))
+	for _, l := range ls {
+		out = append(out, l.Name)
+	}
+	return out
+}
+
+func missingLabels(want, have []string) []string {
+	var out []string
+	for _, w := range want {
+		if !slices.Contains(have, w) {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+// ensureLabels creates labels that do not exist yet, once per adapter.
+func (o *PROpener) ensureLabels(ctx context.Context, labels []string) error {
+	o.labelsMu.Lock()
+	defer o.labelsMu.Unlock()
+	if o.labelsOK == nil {
+		o.labelsOK = map[string]bool{}
+	}
+	for _, l := range labels {
+		if o.labelsOK[l] {
+			continue
+		}
+		status, err := o.doJSON(ctx, "get label", http.MethodGet, o.repoURL("labels", l), nil, nil, http.StatusOK, http.StatusNotFound)
+		if err != nil {
+			return err
+		}
+		if status == http.StatusNotFound {
+			// 422 means another run created it in the meantime.
+			if _, err := o.doJSON(ctx, "create label", http.MethodPost, o.repoURL("labels"),
+				map[string]string{"name": l, "color": "ededed"}, nil, http.StatusCreated, http.StatusUnprocessableEntity); err != nil {
+				return err
+			}
+		}
+		o.labelsOK[l] = true
+	}
+	return nil
+}
+
+func (o *PROpener) addLabels(ctx context.Context, number int, labels []string) error {
+	if err := o.ensureLabels(ctx, labels); err != nil {
+		return err
+	}
+	_, err := o.doJSON(ctx, "add labels", http.MethodPost, o.repoURL("issues", strconv.Itoa(number), "labels"),
+		map[string]any{"labels": labels}, nil, http.StatusOK)
+	return err
+}
+
+// ListFiles lists the blobs of the base branch (ports.RepoTree).
+func (o *PROpener) ListFiles(ctx context.Context) ([]string, bool, error) {
+	var tree struct {
+		Truncated bool `json:"truncated"`
+		Tree      []struct {
+			Path string `json:"path"`
+			Type string `json:"type"`
+		} `json:"tree"`
+	}
+	u := o.repoURL("git", "trees", o.cfg.BaseBranch) + "?recursive=1"
+	if _, err := o.doJSON(ctx, "list tree", http.MethodGet, u, nil, &tree, http.StatusOK); err != nil {
+		return nil, false, err
+	}
+	var paths []string
+	for _, e := range tree.Tree {
+		if e.Type == "blob" {
+			paths = append(paths, e.Path)
+		}
+	}
+	return paths, tree.Truncated, nil
+}
+
+// maxIssuePages bounds the label scan to 1000 items.
+const maxIssuePages = 10
+
+type issueJSON struct {
+	Number      int         `json:"number"`
+	HTMLURL     string      `json:"html_url"`
+	Body        string      `json:"body"`
+	State       string      `json:"state"`
+	Labels      []labelJSON `json:"labels"`
+	CreatedAt   time.Time   `json:"created_at"`
+	PullRequest *struct {
+		MergedAt *time.Time `json:"merged_at"`
+	} `json:"pull_request"`
+}
+
+func (it issueJSON) tracked() ports.TrackedItem {
+	return ports.TrackedItem{
+		Ref:       domain.ItemRef{Number: it.Number, URL: it.HTMLURL, IsPR: it.PullRequest != nil},
+		Open:      it.State == "open",
+		Merged:    it.PullRequest != nil && it.PullRequest.MergedAt != nil,
+		Labels:    labelNames(it.Labels),
+		CreatedAt: it.CreatedAt,
+	}
+}
+
+// FindBySignature scans issues and PRs carrying label for the signature marker.
+func (o *PROpener) FindBySignature(ctx context.Context, label, sigKey string) ([]ports.TrackedItem, error) {
+	marker := ports.Marker(sigKey)
+	var out []ports.TrackedItem
+	for page := 1; page <= maxIssuePages; page++ {
+		q := url.Values{"labels": {label}, "state": {"all"}, "per_page": {"100"}, "page": {strconv.Itoa(page)}}
+		var items []issueJSON
+		if _, err := o.doJSON(ctx, "list issues", http.MethodGet, o.repoURL("issues")+"?"+q.Encode(), nil, &items, http.StatusOK); err != nil {
+			return nil, err
+		}
+		for _, it := range items {
+			if strings.Contains(it.Body, marker) {
+				out = append(out, it.tracked())
+			}
+		}
+		if len(items) < 100 {
+			break
+		}
+	}
+	return out, nil
+}
+
+// GetItems fetches the current state of known items; deleted ones are skipped.
+func (o *PROpener) GetItems(ctx context.Context, numbers []int) ([]ports.TrackedItem, error) {
+	var out []ports.TrackedItem
+	for _, n := range numbers {
+		var it issueJSON
+		status, err := o.doJSON(ctx, "get issue", http.MethodGet, o.repoURL("issues", strconv.Itoa(n)), nil, &it, http.StatusOK, http.StatusNotFound, http.StatusGone)
+		if err != nil {
+			return nil, err
+		}
+		if status != http.StatusOK {
+			continue
+		}
+		out = append(out, it.tracked())
+	}
+	return out, nil
+}
+
+// OpenIssue creates an issue with its labels in one call.
+func (o *PROpener) OpenIssue(ctx context.Context, req ports.IssueRequest) (domain.ItemRef, error) {
+	if err := o.ensureLabels(ctx, req.Labels); err != nil {
+		return domain.ItemRef{}, err
+	}
+	var it issueJSON
+	if _, err := o.doJSON(ctx, "create issue", http.MethodPost, o.repoURL("issues"),
+		map[string]any{"title": req.Title, "body": req.Body, "labels": req.Labels}, &it, http.StatusCreated); err != nil {
+		return domain.ItemRef{}, err
+	}
+	return domain.ItemRef{Number: it.Number, URL: it.HTMLURL, IsPR: false}, nil
 }
 
 // doJSON sends body (if non-nil) as JSON, accepts any of okStatuses, and
@@ -253,15 +441,6 @@ func sortedPaths(files map[string]string) []string {
 	}
 	sort.Strings(paths)
 	return paths
-}
-
-// branchName is tailfix/<incident>-<first 8 hex of sha256 over sorted files>.
-func branchName(cs domain.ChangeSet) string {
-	h := sha256.New()
-	for _, p := range sortedPaths(cs.Files) {
-		h.Write([]byte(p + "\x00" + cs.Files[p] + "\x00"))
-	}
-	return fmt.Sprintf("tailfix/%s-%s", cs.IncidentID, hex.EncodeToString(h.Sum(nil))[:8])
 }
 
 func (o *PROpener) setHeaders(req *http.Request) {

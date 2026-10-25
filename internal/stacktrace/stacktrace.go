@@ -1,3 +1,6 @@
+// Package stacktrace extracts the error type and the ordered frames from stack
+// traces of Java/Kotlin, Node (TypeScript/JavaScript), Python and Go. It does
+// not decide which frames belong to the user's code; see package repomap.
 package stacktrace
 
 import (
@@ -6,99 +9,188 @@ import (
 	"strings"
 )
 
-// Frame holds a resolved file path and line number extracted from a stack trace.
+// Frame is one stack frame as written in the trace.
 type Frame struct {
-	File string // relative path, e.g. "src/main/java/com/example/UserService.java"
-	Line int
+	File     string // trace path; JVM: package dirs + file name, e.g. "com/acme/user/UserService.java"
+	Function string // e.g. "UserService.findByUser", "addItem", "charge", "(*Handler).ServeHTTP"
+	Line     int
+}
+
+// Trace is what Parse extracts from one log message.
+type Trace struct {
+	ErrorType string  // simple name, e.g. "NullPointerException", "TypeError", "nil pointer dereference"; "" if none
+	Frames    []Frame // innermost/root-cause frames first
 }
 
 var (
-	// Java/Kotlin: at com.example.service.UserService.processUser(UserService.java:42)
-	javaRe = regexp.MustCompile(`at\s+([\w$]+(?:\.[\w$]+)+)\.([\w$<>]+)\(([\w$]+\.(java|kt)):(\d+)\)`)
-
-	// Generic colon-style: file.ext:N — covers TS, Go, Kotlin, Rust, Ruby, C#, Swift, PHP, etc.
-	genericColonRe = regexp.MustCompile(`((?:[\w.\-/]+/)?[\w.\-]+\.(?:ts|tsx|js|jsx|go|rb|cs|rs|php|swift|kt|scala|cpp|cc|c|h|hpp|ex|exs)):(\d+)`)
-
-	// Generic quoted-path style: ["']file.ext["'], line N — covers Python tracebacks.
-	genericQuotedRe = regexp.MustCompile(`["']((?:[\w.\-/]+/)?[\w.\-]+\.(?:ts|tsx|js|jsx|py|go|rb|cs|rs|php|swift|kt|scala|cpp|cc|c|h|hpp|ex|exs))["'],?\s+line\s+(\d+)`)
-
-	// Extensions that belong to vendored/third-party directories to skip.
-	skipDirs = []string{"node_modules", "vendor", "site-packages", ".venv", "venv", "__pycache__"}
+	goPanicRe   = regexp.MustCompile(`(?m)^panic: (.*)$`)
+	goFuncRe    = regexp.MustCompile(`^([\w./\-*()]+)\((.*)\)$`)
+	goFileRe    = regexp.MustCompile(`^\t(\S+\.go):(\d+)`)
+	pyTraceRe   = regexp.MustCompile(`Traceback \(most recent call last\):`)
+	pyFrameRe   = regexp.MustCompile(`^\s*File "([^"]+)", line (\d+), in (\S+)`)
+	pyErrorRe   = regexp.MustCompile(`^([A-Za-z_][\w.]*)(?::.*)?$`)
+	nodeFrameRe = regexp.MustCompile(`^\s+at (?:async )?(?:(.+?) \()?(\S+?):(\d+):(\d+)\)?$`)
+	nodeErrorRe = regexp.MustCompile(`(?m)^(\w*Error)(?::|$)`)
+	jvmFrameRe  = regexp.MustCompile(`^\s*at\s+([\w$.<>]+)\.([\w$<>]+)\(([\w$]+\.(?:java|kt|scala|groovy)):(\d+)\)`)
+	jvmCauseRe  = regexp.MustCompile(`^Caused by: ([\w$.]+)`)
+	jvmErrorRe  = regexp.MustCompile(`\b(?:[a-z_$][\w$]*\.)*([A-Z][\w$]*(?:Exception|Error|Throwable))\b`)
 )
 
-// Parse extracts up to 3 unique source file frames from a stack trace message.
-// Returns an empty slice when no recognisable frames are found.
-func Parse(message string) []Frame {
-	var frames []Frame
-	seen := map[string]bool{}
+// Parse extracts the error type and frames from message. Messages that are
+// not stack traces yield an empty Trace (possibly with an ErrorType).
+func Parse(message string) Trace {
+	switch {
+	case goPanicRe.MatchString(message):
+		return parseGo(message)
+	case pyTraceRe.MatchString(message):
+		return parsePython(message)
+	}
+	if t, ok := parseNode(message); ok {
+		return t
+	}
+	return parseJVM(message)
+}
 
+func parseGo(message string) Trace {
+	t := Trace{ErrorType: goErrorType(goPanicRe.FindStringSubmatch(message)[1])}
+	lines := strings.Split(message, "\n")
+	for i := 0; i+1 < len(lines); i++ {
+		fn := goFuncRe.FindStringSubmatch(lines[i])
+		if fn == nil || strings.HasPrefix(lines[i], "created by ") {
+			continue
+		}
+		file := goFileRe.FindStringSubmatch(lines[i+1])
+		if file == nil {
+			continue
+		}
+		t.Frames = append(t.Frames, Frame{File: file[1], Function: goFunction(fn[1]), Line: atoi(file[2])})
+		i++
+	}
+	return t
+}
+
+func goErrorType(panicMsg string) string {
+	msg := strings.TrimPrefix(panicMsg, "runtime error: ")
+	switch {
+	case strings.Contains(msg, "nil pointer dereference"):
+		return "nil pointer dereference"
+	case strings.HasPrefix(msg, "index out of range"):
+		return "index out of range"
+	default:
+		return "panic"
+	}
+}
+
+// goFunction drops the import path and package: "net/http.serverHandler.ServeHTTP"
+// → "serverHandler.ServeHTTP", "main.(*Handler).ServeHTTP" → "(*Handler).ServeHTTP".
+func goFunction(qualified string) string {
+	if i := strings.LastIndex(qualified, "/"); i >= 0 {
+		qualified = qualified[i+1:]
+	}
+	if i := strings.Index(qualified, "."); i >= 0 {
+		return qualified[i+1:]
+	}
+	return qualified
+}
+
+func parsePython(message string) Trace {
+	var t Trace
+	lines := strings.Split(message, "\n")
+	inTrace := false
+	for _, line := range lines {
+		if pyTraceRe.MatchString(line) {
+			inTrace = true
+			continue
+		}
+		if !inTrace {
+			continue
+		}
+		if m := pyFrameRe.FindStringSubmatch(line); m != nil {
+			// Python prints the outermost frame first; keep innermost first.
+			t.Frames = append([]Frame{{File: m[1], Function: m[3], Line: atoi(m[2])}}, t.Frames...)
+			continue
+		}
+		if line == "" || line[0] == ' ' || line[0] == '\t' {
+			continue
+		}
+		if m := pyErrorRe.FindStringSubmatch(line); m != nil {
+			t.ErrorType = simpleName(m[1])
+		}
+	}
+	return t
+}
+
+func parseNode(message string) (Trace, bool) {
+	var t Trace
+	found := false
 	for _, line := range strings.Split(message, "\n") {
-		if len(frames) >= 3 {
-			break
-		}
-		line = strings.TrimSpace(line)
-
-		if m := javaRe.FindStringSubmatch(line); m != nil {
-			fqClass, ext, lineNum := m[1], m[4], parseInt(m[5])
-			addFrame(&frames, seen, jvmToPath(fqClass, ext), lineNum)
+		m := nodeFrameRe.FindStringSubmatch(line)
+		if m == nil {
 			continue
 		}
-
-		if m := genericColonRe.FindStringSubmatch(line); m != nil {
-			raw, lineNum := m[1], parseInt(m[2])
-			if !isVendored(raw) {
-				addFrame(&frames, seen, normalizePath(raw), lineNum)
-			}
+		found = true
+		file := strings.TrimPrefix(m[2], "file://")
+		if strings.HasPrefix(file, "node:") || strings.HasPrefix(file, "internal/") {
 			continue
 		}
+		t.Frames = append(t.Frames, Frame{File: file, Function: m[1], Line: atoi(m[3])})
+	}
+	if !found {
+		return Trace{}, false
+	}
+	if m := nodeErrorRe.FindStringSubmatch(message); m != nil {
+		t.ErrorType = m[1]
+	}
+	return t, true
+}
 
-		if m := genericQuotedRe.FindStringSubmatch(line); m != nil {
-			raw, lineNum := m[1], parseInt(m[2])
-			if !isVendored(raw) {
-				addFrame(&frames, seen, normalizePath(raw), lineNum)
-			}
+func parseJVM(message string) Trace {
+	var t Trace
+	blocks := [][]Frame{nil}
+	cause := ""
+	for _, line := range strings.Split(message, "\n") {
+		if m := jvmCauseRe.FindStringSubmatch(line); m != nil {
+			cause = simpleName(m[1])
+			blocks = append(blocks, nil)
+			continue
+		}
+		m := jvmFrameRe.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		fqcn, method, file := m[1], m[2], m[3]
+		pkg, class := "", fqcn
+		if i := strings.LastIndex(fqcn, "."); i >= 0 {
+			pkg, class = fqcn[:i], fqcn[i+1:]
+		}
+		path := file
+		if pkg != "" {
+			path = strings.ReplaceAll(pkg, ".", "/") + "/" + file
+		}
+		last := len(blocks) - 1
+		blocks[last] = append(blocks[last], Frame{File: path, Function: class + "." + method, Line: atoi(m[4])})
+	}
+	// The root cause is the last "Caused by" block; its frames matter most.
+	for i := len(blocks) - 1; i >= 0; i-- {
+		t.Frames = append(t.Frames, blocks[i]...)
+	}
+	t.ErrorType = cause
+	if t.ErrorType == "" {
+		if m := jvmErrorRe.FindStringSubmatch(message); m != nil {
+			t.ErrorType = m[1]
 		}
 	}
-	return frames
+	return t
 }
 
-func addFrame(frames *[]Frame, seen map[string]bool, path string, lineNum int) {
-	key := path + ":" + strconv.Itoa(lineNum)
-	if seen[key] {
-		return
+func simpleName(qualified string) string {
+	if i := strings.LastIndex(qualified, "."); i >= 0 {
+		return qualified[i+1:]
 	}
-	seen[key] = true
-	*frames = append(*frames, Frame{File: path, Line: lineNum})
+	return qualified
 }
 
-// jvmToPath converts a fully-qualified JVM class name to a Maven/Gradle source path.
-func jvmToPath(fqClass, ext string) string {
-	dir := "java"
-	if ext == "kt" {
-		dir = "kotlin"
-	}
-	return "src/main/" + dir + "/" + strings.ReplaceAll(fqClass, ".", "/") + "." + ext
-}
-
-// normalizePath strips leading absolute path components, keeping from the first
-// meaningful path segment onward.
-func normalizePath(raw string) string {
-	if i := strings.Index(raw, "src/"); i >= 0 {
-		return raw[i:]
-	}
-	return strings.TrimLeft(raw, "/")
-}
-
-func isVendored(path string) bool {
-	for _, dir := range skipDirs {
-		if strings.Contains(path, dir) {
-			return true
-		}
-	}
-	return false
-}
-
-func parseInt(s string) int {
+func atoi(s string) int {
 	n, _ := strconv.Atoi(s)
 	return n
 }

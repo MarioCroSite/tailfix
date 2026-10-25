@@ -319,7 +319,8 @@ ingest:
   poll_interval: 20ms
   delay: 0s
 detect:
-  min_events: 1
+  min_occurrences: 1
+  collect_for: 0s
 llm:
   kind: anthropic
   base_url: %s

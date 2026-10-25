@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 	"fmt"
-	"strings"
 	"sync"
 	"time"
 
@@ -18,8 +17,9 @@ import (
 	"tailfix/internal/logparse"
 	"tailfix/internal/obs"
 	"tailfix/internal/ports"
+	"tailfix/internal/repomap"
 	"tailfix/internal/sanitizer"
-	"tailfix/internal/stacktrace"
+	"tailfix/internal/usecases/dedup"
 	detect "tailfix/internal/usecases/detect"
 	pipeline "tailfix/internal/usecases/pipeline"
 )
@@ -38,15 +38,17 @@ func (n *nopSource) Events(ctx context.Context) (<-chan domain.LogEvent, error) 
 
 type nopTarget struct{}
 
-func (n *nopTarget) OpenDraftPR(_ context.Context, _ domain.ChangeSet) (string, error) {
-	return "local://stub-pr", nil
+func (n *nopTarget) OpenDraftPR(_ context.Context, _ domain.ChangeSet) (domain.ItemRef, error) {
+	return domain.ItemRef{URL: "local://stub-pr"}, nil
 }
 
-// serviceRoute pairs the PR target with an optional file fetcher for a service.
-type serviceRoute struct {
-	target  ports.PRTarget
-	fetcher ports.FileFetcher // nil when the SCM adapter does not support file reads
-}
+// pruneEvery is how often old occurrence rows are deleted.
+const (
+	pruneEvery          = time.Hour
+	occurrenceRetention = 30 * 24 * time.Hour
+	repoTreeTTL         = 10 * time.Minute
+	tickEvery           = time.Second
+)
 
 func Run(ctx context.Context, cfgPath string) error {
 	cfg, err := config.Load(cfgPath)
@@ -84,50 +86,18 @@ func Run(ctx context.Context, cfgPath string) error {
 		return fmt.Errorf("unsupported llm.kind %q", cfg.LLM.Kind)
 	}
 
+	store, err := openState(ctx, cfg.State.Kind)
+	if err != nil {
+		return err
+	}
+	defer store.Close() //nolint:errcheck
+
 	// Resolved lazily so configs without GitHub never require the token.
 	githubToken := func() (string, error) { return config.Secret("TAILFIX_GITHUB_TOKEN") }
-
-	var defaultTarget ports.PRTarget
-	var defaultFetcher ports.FileFetcher
-	switch cfg.SCM.Kind {
-	case "github":
+	newGitHubRoute := func(owner, repo, baseBranch string) (*route, error) {
 		token, secretErr := githubToken()
 		if secretErr != nil {
-			return fmt.Errorf("github adapter: %w", secretErr)
-		}
-		opener, ghErr := githubAdapter.New(githubAdapter.Config{
-			Token:      token,
-			Owner:      cfg.SCM.Owner,
-			Repo:       cfg.SCM.Repo,
-			BaseBranch: cfg.SCM.BaseBranch,
-			BaseURL:    cfg.SCM.BaseURL,
-		})
-		if ghErr != nil {
-			return fmt.Errorf("github adapter: %w", ghErr)
-		}
-		opener.WithResilience(cfg.Resilience)
-		defaultTarget = opener
-		defaultFetcher = opener
-	case "nop", "":
-		defaultTarget = &nopTarget{}
-	default:
-		return fmt.Errorf("unsupported scm.kind %q", cfg.SCM.Kind)
-	}
-
-	// Per-service routing table — overrides the default target/fetcher above.
-	routingTable := make(map[string]serviceRoute)
-	for _, t := range cfg.Targets {
-		owner, repo, parseErr := config.ParseRepoURL(t.RepoURL)
-		if parseErr != nil {
-			return fmt.Errorf("parse repo_url for service %q: %w", t.Service, parseErr)
-		}
-		baseBranch := t.BaseBranch
-		if baseBranch == "" {
-			baseBranch = "main"
-		}
-		token, secretErr := githubToken()
-		if secretErr != nil {
-			return fmt.Errorf("github adapter for service %q: %w", t.Service, secretErr)
+			return nil, secretErr
 		}
 		opener, ghErr := githubAdapter.New(githubAdapter.Config{
 			Token:      token,
@@ -137,34 +107,90 @@ func Run(ctx context.Context, cfgPath string) error {
 			BaseURL:    cfg.SCM.BaseURL,
 		})
 		if ghErr != nil {
-			return fmt.Errorf("github adapter for service %q: %w", t.Service, ghErr)
+			return nil, ghErr
 		}
 		opener.WithResilience(cfg.Resilience)
-		routingTable[t.Service] = serviceRoute{target: opener, fetcher: opener}
+		name := owner + "/" + repo
+		return &route{
+			repo:    name,
+			target:  opener,
+			fetcher: opener,
+			tracker: opener,
+			index:   repomap.NewCache(opener, repoTreeTTL, nil),
+			checker: dedup.NewChecker(opener, store, name, cfg.SCM.Label, cfg.SCM.IgnoreLabel, nil),
+		}, nil
 	}
 
-	detCfg := detect.Config{
-		Window:                 cfg.Detect.Window,
-		MinEvents:              cfg.Detect.MinEvents,
-		ErrorRateThreshold:     cfg.Detect.ErrorRateThreshold,
-		CriticalBurstThreshold: cfg.Detect.CriticalBurstThreshold,
+	var fallback *route
+	switch cfg.SCM.Kind {
+	case "github":
+		r, ghErr := newGitHubRoute(cfg.SCM.Owner, cfg.SCM.Repo, cfg.SCM.BaseBranch)
+		if ghErr != nil {
+			return fmt.Errorf("github adapter: %w", ghErr)
+		}
+		fallback = r
+	case "nop", "":
+		fallback = &route{repo: "default", target: &nopTarget{}}
+	default:
+		return fmt.Errorf("unsupported scm.kind %q", cfg.SCM.Kind)
 	}
 
-	// Shared pipeline options, built once — the per-route fetcher is added per incident.
+	// Per-service routes override the fallback.
+	routes := make(map[string]*route)
+	ownQuery := make(map[string]bool)
+	for _, t := range cfg.Targets {
+		owner, repo, parseErr := config.ParseRepoURL(t.RepoURL)
+		if parseErr != nil {
+			return fmt.Errorf("parse repo_url for service %q: %w", t.Service, parseErr)
+		}
+		baseBranch := t.BaseBranch
+		if baseBranch == "" {
+			baseBranch = "main"
+		}
+		r, ghErr := newGitHubRoute(owner, repo, baseBranch)
+		if ghErr != nil {
+			return fmt.Errorf("github adapter for service %q: %w", t.Service, ghErr)
+		}
+		routes[t.Service] = r
+		if t.LokiQuery != "" {
+			ownQuery[t.Service] = true
+		}
+	}
+
 	pipeOpts := []pipeline.Option{
 		pipeline.WithLogger(logger),
 		pipeline.WithRemediationAttempts(cfg.Pipeline.RemediationAttempts),
 	}
+	disp := newDispatcher(dispatcherDeps{
+		det: detect.New(detect.Config{
+			Window:     cfg.Detect.Window,
+			CollectFor: cfg.Detect.CollectFor,
+		}),
+		store:    store,
+		routes:   routes,
+		fallback: fallback,
+		ownQuery: ownQuery,
+		naming:   cfg.NamingFor,
+		minOcc:   cfg.MinOccurrencesFor,
+		run: func(ctx context.Context, r *route, inc domain.Incident, pub pipeline.Publish) (pipeline.Result, error) {
+			// Decouple the run from the shutdown signal so an in-flight
+			// LLM+GitHub run completes after SIGTERM; pipeline.timeout bounds it.
+			runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cfg.Pipeline.Timeout)
+			defer cancel()
+			opts := append([]pipeline.Option{pipeline.WithFileFetcher(r.fetcher)}, pipeOpts...)
+			if r.tracker != nil {
+				opts = append(opts, pipeline.WithIssueTracker(r.tracker))
+			}
+			return pipeline.New(provider, r.target, status, opts...).Run(runCtx, inc, pub)
+		},
+		now:          time.Now,
+		log:          logger,
+		maxPipelines: maxConcurrentPipelines,
+	})
 
-	// sem caps concurrent LLM+SCM pipelines; wg tracks in-flight goroutines for
-	// graceful drain when ctx is cancelled.
-	sem := make(chan struct{}, maxConcurrentPipelines)
 	var wg sync.WaitGroup
-
-	// runWorker launches a goroutine that reads log events from src, feeds them into
-	// det, and dispatches a bounded pipeline goroutine for each incident that fires.
-	// defaultRoute is used when the incident's service has no entry in routingTable.
-	runWorker := func(src ports.LogSource, det *detect.Detector, defaultRoute serviceRoute) {
+	// runWorker forwards error events from src to the dispatcher.
+	runWorker := func(src ports.LogSource, fromDefault bool) {
 		events, startErr := src.Events(ctx)
 		if startErr != nil {
 			logger.Error("start ingest worker", "err", startErr)
@@ -184,54 +210,13 @@ func Run(ctx context.Context, cfgPath string) error {
 						continue
 					}
 					e.Message = sanitizer.Redact(e.Message)
-					inc, fired := det.Add(e)
-					if !fired {
-						continue
-					}
-					// Per-service entry in the routing table wins over the worker default.
-					incRoute := defaultRoute
-					if r, found := routingTable[inc.Service]; found {
-						incRoute = r
-					}
-					inc = enrichWithSource(ctx, inc, incRoute.fetcher)
-
-					// Acquire a pipeline slot, respecting context cancellation.
-					select {
-					case sem <- struct{}{}:
-					case <-ctx.Done():
-						return
-					}
-
-					wg.Add(1)
-					incCopy := inc
-					routeCopy := incRoute
-					go func() {
-						defer wg.Done()
-						defer func() { <-sem }()
-						// Decouple the pipeline context from the shutdown signal so an
-						// in-flight LLM+GitHub run can complete gracefully after SIGTERM.
-						// pipeline.timeout bounds the run so drain cannot hang indefinitely.
-						pipeCtx, pipeCancel := context.WithTimeout(context.WithoutCancel(ctx), cfg.Pipeline.Timeout)
-						defer pipeCancel()
-						opts := append([]pipeline.Option{pipeline.WithFileFetcher(routeCopy.fetcher)}, pipeOpts...)
-						pipe := pipeline.New(provider, routeCopy.target, status, opts...)
-						if runErr := pipe.Run(pipeCtx, incCopy); runErr != nil {
-							logger.Error("pipeline error", "err", runErr)
-						}
-					}()
-
+					disp.handle(ctx, e, fromDefault)
 				case <-ctx.Done():
 					return
 				}
 			}
 		}()
 	}
-
-	store, err := openState(ctx, cfg.State.Kind)
-	if err != nil {
-		return err
-	}
-	defer store.Close() //nolint:errcheck
 
 	// newLokiSource resolves credentials up front so a missing secret fails
 	// startup before any worker runs.
@@ -255,10 +240,9 @@ func Run(ctx context.Context, cfgPath string) error {
 	}
 
 	type worker struct {
-		src   ports.LogSource
-		route serviceRoute
+		src         ports.LogSource
+		fromDefault bool
 	}
-	defaultRoute := serviceRoute{target: defaultTarget, fetcher: defaultFetcher}
 	var workers []worker
 
 	// Default ingest worker — reads all services from the shared stream.
@@ -268,9 +252,9 @@ func Run(ctx context.Context, cfgPath string) error {
 		if srcErr != nil {
 			return fmt.Errorf("ingest: %w", srcErr)
 		}
-		workers = append(workers, worker{src, defaultRoute})
+		workers = append(workers, worker{src, true})
 	case "nop", "":
-		workers = append(workers, worker{&nopSource{}, defaultRoute})
+		workers = append(workers, worker{&nopSource{}, true})
 	default:
 		return fmt.Errorf("unsupported ingest.kind %q", cfg.Ingest.Kind)
 	}
@@ -288,20 +272,40 @@ func Run(ctx context.Context, cfgPath string) error {
 		if t.LokiAuth != nil {
 			auth = *t.LokiAuth
 		}
-		route, found := routingTable[t.Service]
-		if !found {
-			route = defaultRoute
-		}
 		src, srcErr := newLokiSource(lokiURL, t.LokiQuery, auth)
 		if srcErr != nil {
 			return fmt.Errorf("ingest for service %q: %w", t.Service, srcErr)
 		}
-		workers = append(workers, worker{src, route})
+		workers = append(workers, worker{src, false})
 	}
 
 	for _, w := range workers {
-		runWorker(w.src, detect.New(detCfg), w.route)
+		runWorker(w.src, w.fromDefault)
 	}
+
+	// The dispatcher's clock: retry deferred events, fire due incidents, and
+	// prune old occurrence rows.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ticker := time.NewTicker(tickEvery)
+		defer ticker.Stop()
+		lastPrune := time.Now()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case now := <-ticker.C:
+				disp.tick(ctx)
+				if now.Sub(lastPrune) >= pruneEvery {
+					lastPrune = now
+					if pruneErr := store.PruneOccurrences(ctx, now.Add(-occurrenceRetention)); pruneErr != nil {
+						logger.Warn("prune occurrences", "err", pruneErr)
+					}
+				}
+			}
+		}
+	}()
 
 	logger.Info("tailfix started",
 		"ingest", cfg.Ingest.Kind,
@@ -314,32 +318,8 @@ func Run(ctx context.Context, cfgPath string) error {
 
 	<-ctx.Done()
 	wg.Wait()
+	disp.wait()
 	return nil
-}
-
-// enrichWithSource parses stack frames from incident events and fetches matching
-// source files from the target repo. Errors are silently skipped — enrichment is
-// best-effort and should never block the pipeline.
-func enrichWithSource(ctx context.Context, inc domain.Incident, fetcher ports.FileFetcher) domain.Incident {
-	if fetcher == nil {
-		return inc
-	}
-	var msgs strings.Builder
-	for _, e := range inc.Events {
-		msgs.WriteString(e.Message)
-		msgs.WriteByte('\n')
-	}
-	for _, frame := range stacktrace.Parse(msgs.String()) {
-		content, err := fetcher.FetchFile(ctx, frame.File)
-		if err != nil {
-			continue
-		}
-		inc.SourceFiles = append(inc.SourceFiles, domain.SourceFile{
-			Path:    frame.File,
-			Content: content,
-		})
-	}
-	return inc
 }
 
 // openState builds the configured state store; postgres fails fast when the

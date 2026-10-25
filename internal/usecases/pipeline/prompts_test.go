@@ -9,9 +9,9 @@ import (
 
 func TestAnalysisRequestIncludesSourceWhenPresent(t *testing.T) {
 	inc := domain.Incident{
-		Service:   "svc",
-		ErrorRate: 0.8,
-		Events:    []domain.LogEvent{{Level: "error", Message: "NPE"}},
+		Service:     "svc",
+		Occurrences: 5,
+		Events:      []domain.LogEvent{{Level: "error", Message: "NPE"}},
 		SourceFiles: []domain.SourceFile{
 			{Path: "src/main/java/com/example/UserService.java", Content: "public class UserService {}"},
 		},
@@ -24,9 +24,9 @@ func TestAnalysisRequestIncludesSourceWhenPresent(t *testing.T) {
 
 func TestRemediationRequestIncludesSourceWhenPresent(t *testing.T) {
 	inc := domain.Incident{
-		Service:   "svc",
-		ErrorRate: 0.8,
-		Events:    []domain.LogEvent{{Level: "error", Message: "NPE"}},
+		Service:     "svc",
+		Occurrences: 5,
+		Events:      []domain.LogEvent{{Level: "error", Message: "NPE"}},
 		SourceFiles: []domain.SourceFile{
 			{Path: "src/main/java/com/example/UserService.java", Content: "public class UserService {}"},
 		},
@@ -58,4 +58,11 @@ func TestAnalysisRequestNoSourceWhenEmpty(t *testing.T) {
 	triage := domain.TriageResult{Severity: "low", Summary: "minor"}
 	req := analysisRequest(inc, triage)
 	assert.NotContains(t, req.User, "Source files")
+}
+
+func TestTriageRequestIncludesOccurrences(t *testing.T) {
+	req := triageRequest(domain.Incident{Service: "svc", Pattern: "NPE", Occurrences: 5, ErrorType: "NullPointerException"})
+	assert.Contains(t, req.User, "Occurrences: 5")
+	assert.Contains(t, req.User, "Error type: NullPointerException")
+	assert.NotContains(t, req.User, "Error rate")
 }

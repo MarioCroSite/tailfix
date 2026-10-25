@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -22,10 +23,35 @@ type capturePRTarget struct {
 	lastPatch domain.ChangeSet
 }
 
-func (c *capturePRTarget) OpenDraftPR(_ context.Context, cs domain.ChangeSet) (string, error) {
+func (c *capturePRTarget) OpenDraftPR(_ context.Context, cs domain.ChangeSet) (domain.ItemRef, error) {
 	c.calls++
 	c.lastPatch = cs
-	return "https://github.com/test/repo/pull/1", nil
+	return domain.ItemRef{Number: 1, URL: "https://github.com/test/repo/pull/1", IsPR: true}, nil
+}
+
+type captureTracker struct {
+	issues []ports.IssueRequest
+}
+
+func (c *captureTracker) FindBySignature(context.Context, string, string) ([]ports.TrackedItem, error) {
+	return nil, nil
+}
+
+func (c *captureTracker) GetItems(context.Context, []int) ([]ports.TrackedItem, error) {
+	return nil, nil
+}
+
+func (c *captureTracker) OpenIssue(_ context.Context, req ports.IssueRequest) (domain.ItemRef, error) {
+	c.issues = append(c.issues, req)
+	return domain.ItemRef{Number: 9, URL: "https://github.com/test/repo/issues/9"}, nil
+}
+
+var testPublish = pipeline.Publish{
+	Branch:      "bug/PAY-3f9a1c-nullpointer",
+	TitlePrefix: "[PAY-3f9a1c] ",
+	Header:      "This error (PAY-3f9a1c) occurred again after #4 was merged.",
+	Marker:      "<!-- tailfix:signature=3f9a1c0000000000 -->",
+	Labels:      []string{"tailfix"},
 }
 
 // scriptedLLM answers by schema name; Patch replies are consumed in order
@@ -110,7 +136,7 @@ func testIncident(sources ...domain.SourceFile) domain.Incident {
 		Service:     "user-service",
 		StartedAt:   now,
 		Events:      []domain.LogEvent{{Timestamp: now, Level: "error", Service: "user-service", Message: "NPE"}},
-		ErrorRate:   1.0,
+		Occurrences: 1,
 		SourceFiles: sources,
 	}
 }
@@ -121,10 +147,16 @@ func javaIncident() domain.Incident {
 
 func run(t *testing.T, llm ports.LLMProvider, inc domain.Incident, opts ...pipeline.Option) (*capturePRTarget, string, error) {
 	t.Helper()
+	target, out, _, err := runWith(t, llm, inc, pipeline.Publish{Branch: "b"}, opts...)
+	return target, out, err
+}
+
+func runWith(t *testing.T, llm ports.LLMProvider, inc domain.Incident, pub pipeline.Publish, opts ...pipeline.Option) (*capturePRTarget, string, pipeline.Result, error) {
+	t.Helper()
 	target := &capturePRTarget{}
 	var out bytes.Buffer
-	err := pipeline.New(llm, target, obs.NewStatusPrinterTo(&out), opts...).Run(context.Background(), inc)
-	return target, out.String(), err
+	res, err := pipeline.New(llm, target, obs.NewStatusPrinterTo(&out), opts...).Run(context.Background(), inc, pub)
+	return target, out.String(), res, err
 }
 
 func TestPipelineOpensPRWithAppliedEdits(t *testing.T) {
@@ -207,7 +239,7 @@ func TestPipelineGivesUpAfterAttempts(t *testing.T) {
 		patchJSON(edit("src/A.java", "nope", "y")),
 	}}
 	target, out, err := run(t, llm, javaIncident())
-	require.Error(t, err)
+	require.NoError(t, err, "an exhausted remediation is an outcome, not a failure")
 	assert.Zero(t, target.calls)
 	assert.Contains(t, out, "remediation failed")
 	assert.Len(t, llm.patchRequests(), 2)
@@ -218,7 +250,7 @@ func TestPipelineRemediationAttemptsOption(t *testing.T) {
 		patchJSON(edit("src/A.java", "nope", "y")),
 	}}
 	_, _, err := run(t, llm, javaIncident(), pipeline.WithRemediationAttempts(3))
-	require.Error(t, err)
+	require.NoError(t, err)
 	assert.Len(t, llm.patchRequests(), 3)
 }
 
@@ -240,7 +272,7 @@ func TestPipelineRejectsForbiddenEdit(t *testing.T) {
 		patchJSON(edit(".github/workflows/ci.yml", "run: test", "run: evil")),
 	}}
 	target, _, err := run(t, llm, inc)
-	require.Error(t, err)
+	require.NoError(t, err)
 	assert.Zero(t, target.calls)
 	assert.NotContains(t, llm.patchRequests()[0].User, "run: test", "forbidden files must not be offered as editable context")
 }
@@ -297,4 +329,123 @@ func TestPipelineDefaultsEmptyPRTitle(t *testing.T) {
 	target, _, err := run(t, llm, javaIncident())
 	require.NoError(t, err)
 	assert.Equal(t, "fix: tailfix remediation for inc-1", target.lastPatch.PRTitle)
+}
+
+func incidentWithEvents(n, size int) domain.Incident {
+	inc := javaIncident()
+	inc.Occurrences = 5
+	inc.Pattern = "NullPointerException: user is null"
+	inc.Events = nil
+	for i := 0; i < n; i++ {
+		inc.Events = append(inc.Events, domain.LogEvent{Message: strings.Repeat("x", size)})
+	}
+	return inc
+}
+
+func TestPublishComposesPR(t *testing.T) {
+	llm := &scriptedLLM{triage: actionable, analysis: analysisJSON("src/A.java"), patches: []any{patchJSON(validEdit)}}
+	target, _, res, err := runWith(t, llm, javaIncident(), testPublish)
+	require.NoError(t, err)
+	require.NotNil(t, res.PR)
+	assert.Equal(t, 1, res.PR.Number)
+	cs := target.lastPatch
+	assert.Equal(t, "[PAY-3f9a1c] fix: null check", cs.PRTitle)
+	assert.True(t, strings.HasPrefix(cs.PRBody, testPublish.Header+"\n\n"))
+	assert.True(t, strings.HasSuffix(cs.PRBody, "\n\n"+testPublish.Marker))
+	assert.Equal(t, "bug/PAY-3f9a1c-nullpointer", cs.Branch)
+	assert.Equal(t, []string{"tailfix"}, cs.Labels)
+}
+
+func TestRecheckSkipsBeforeOpening(t *testing.T) {
+	llm := &scriptedLLM{triage: actionable, analysis: analysisJSON("src/A.java"), patches: []any{patchJSON(validEdit)}}
+	pub := testPublish
+	pub.Recheck = func(context.Context) (bool, string, error) { return true, "open PR #12", nil }
+	target, _, res, err := runWith(t, llm, javaIncident(), pub)
+	require.NoError(t, err)
+	assert.Zero(t, target.calls)
+	assert.Equal(t, "open PR #12", res.Skipped)
+}
+
+func assertNotACodeFixIssue(t *testing.T, tr *captureTracker, res pipeline.Result) {
+	t.Helper()
+	require.Len(t, tr.issues, 1)
+	is := tr.issues[0]
+	assert.Equal(t, "[PAY-3f9a1c] Not a code fix: NullPointerException: user is null", is.Title)
+	assert.True(t, strings.HasPrefix(is.Body, testPublish.Header))
+	assert.Contains(t, is.Body, "seen 5×")
+	assert.Contains(t, is.Body, "**Root cause:**")
+	assert.Contains(t, is.Body, "**Suggested action:**")
+	assert.True(t, strings.HasSuffix(is.Body, testPublish.Marker))
+	assert.Equal(t, []string{"tailfix"}, is.Labels)
+	require.NotNil(t, res.Issue)
+	assert.Equal(t, 9, res.Issue.Number)
+}
+
+func TestNotActionableOpensIssue(t *testing.T) {
+	tr := &captureTracker{}
+	llm := &scriptedLLM{triage: `{"actionable":false,"severity":"low","summary":"database is down"}`}
+	_, _, res, err := runWith(t, llm, incidentWithEvents(1, 10), testPublish, pipeline.WithIssueTracker(tr))
+	require.NoError(t, err)
+	assertNotACodeFixIssue(t, tr, res)
+	assert.Contains(t, tr.issues[0].Body, "database is down")
+}
+
+func TestEmptyEditsOpensIssue(t *testing.T) {
+	tr := &captureTracker{}
+	llm := &scriptedLLM{triage: actionable, analysis: analysisJSON("src/A.java"), patches: []any{patchJSON()}}
+	inc := incidentWithEvents(1, 10)
+	_, _, res, err := runWith(t, llm, inc, testPublish, pipeline.WithIssueTracker(tr))
+	require.NoError(t, err)
+	assertNotACodeFixIssue(t, tr, res)
+}
+
+func TestNoEditableFilesOpensIssue(t *testing.T) {
+	tr := &captureTracker{}
+	llm := &scriptedLLM{triage: actionable, analysis: analysisJSON()}
+	inc := incidentWithEvents(1, 10)
+	inc.SourceFiles = nil
+	_, _, res, err := runWith(t, llm, inc, testPublish, pipeline.WithIssueTracker(tr))
+	require.NoError(t, err)
+	assertNotACodeFixIssue(t, tr, res)
+}
+
+func TestRemediationExhaustedOpensIssueNotError(t *testing.T) {
+	tr := &captureTracker{}
+	llm := &scriptedLLM{triage: actionable, analysis: analysisJSON("src/A.java"), patches: []any{patchJSON(edit("src/A.java", "nope", "y"))}}
+	_, _, res, err := runWith(t, llm, incidentWithEvents(1, 10), testPublish, pipeline.WithIssueTracker(tr))
+	require.NoError(t, err)
+	require.Len(t, tr.issues, 1)
+	assert.Equal(t, "[PAY-3f9a1c] No valid fix found: NullPointerException: user is null", tr.issues[0].Title)
+	assert.Contains(t, tr.issues[0].Body, "could not produce a valid fix within 2 attempts")
+	require.NotNil(t, res.Issue)
+}
+
+func TestIssueBodyBounded(t *testing.T) {
+	tr := &captureTracker{}
+	llm := &scriptedLLM{triage: `{"actionable":false,"severity":"low","summary":"x"}`}
+	_, _, _, err := runWith(t, llm, incidentWithEvents(3, 10000), testPublish, pipeline.WithIssueTracker(tr))
+	require.NoError(t, err)
+	require.Len(t, tr.issues, 1)
+	assert.LessOrEqual(t, len(tr.issues[0].Body), 4000+len(testPublish.Header)+len(testPublish.Marker)+600)
+}
+
+func TestNoIssueTrackerKeepsSkipBehaviour(t *testing.T) {
+	llm := &scriptedLLM{triage: `{"actionable":false,"severity":"low","summary":"database is down"}`}
+	_, _, res, err := runWith(t, llm, javaIncident(), testPublish)
+	require.NoError(t, err)
+	assert.Nil(t, res.Issue)
+	assert.Contains(t, res.Skipped, "database is down")
+}
+
+type failingLLM struct{}
+
+func (failingLLM) Complete(context.Context, ports.LLMRequest) (ports.LLMResponse, error) {
+	return ports.LLMResponse{}, fmt.Errorf("503 overloaded")
+}
+
+func TestLLMErrorReturnsError(t *testing.T) {
+	tr := &captureTracker{}
+	_, _, _, err := runWith(t, failingLLM{}, javaIncident(), testPublish, pipeline.WithIssueTracker(tr))
+	require.Error(t, err)
+	assert.Empty(t, tr.issues)
 }

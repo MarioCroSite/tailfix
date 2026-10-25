@@ -11,6 +11,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"tailfix/internal/domain"
 	"tailfix/internal/ports"
 )
 
@@ -77,6 +78,69 @@ func Run(t *testing.T, newStore func(t *testing.T) ports.StateStore) {
 		again, err := s.AcquireSourceLock(within, src)
 		require.NoError(t, err)
 		again.Release()
+	})
+
+	t.Run("ItemsRoundTrip", func(t *testing.T) {
+		s := newStore(t)
+		repo, sig := source(t), "sig"
+		require.NoError(t, s.RecordItem(ctx, repo, sig, domain.ItemRef{Number: 5, URL: "u5", IsPR: false}))
+		require.NoError(t, s.RecordItem(ctx, repo, sig, domain.ItemRef{Number: 3, URL: "u3", IsPR: true}))
+		require.NoError(t, s.RecordItem(ctx, repo, sig, domain.ItemRef{Number: 3, URL: "u3", IsPR: true}))
+		items, err := s.Items(ctx, repo, sig)
+		require.NoError(t, err)
+		assert.Equal(t, []domain.ItemRef{{Number: 3, URL: "u3", IsPR: true}, {Number: 5, URL: "u5", IsPR: false}}, items)
+	})
+
+	t.Run("ItemsIsolated", func(t *testing.T) {
+		s := newStore(t)
+		repo := source(t)
+		require.NoError(t, s.RecordItem(ctx, repo, "a", domain.ItemRef{Number: 1, URL: "u", IsPR: true}))
+		items, err := s.Items(ctx, repo, "b")
+		require.NoError(t, err)
+		assert.Empty(t, items)
+		items, err = s.Items(ctx, repo+"x", "a")
+		require.NoError(t, err)
+		assert.Empty(t, items)
+	})
+
+	t.Run("BackoffRoundTrip", func(t *testing.T) {
+		s := newStore(t)
+		repo := source(t)
+		_, found, err := s.Backoff(ctx, repo, "sig")
+		require.NoError(t, err)
+		assert.False(t, found)
+		until := time.Unix(0, 1700000000123456789)
+		require.NoError(t, s.SetBackoff(ctx, repo, "sig", until))
+		got, found, err := s.Backoff(ctx, repo, "sig")
+		require.NoError(t, err)
+		require.True(t, found)
+		assert.Equal(t, until.UnixNano(), got.UnixNano())
+	})
+
+	t.Run("OccurrencesAccumulate", func(t *testing.T) {
+		s := newStore(t)
+		repo := source(t)
+		require.NoError(t, s.RecordOccurrences(ctx, repo, "sig", 2, time.Unix(100, 0)))
+		require.NoError(t, s.RecordOccurrences(ctx, repo, "sig", 3, time.Unix(200, 0)))
+		require.NoError(t, s.PruneOccurrences(ctx, time.Unix(150, 0)))
+		require.NoError(t, s.PruneOccurrences(ctx, time.Unix(300, 0)))
+		require.NoError(t, s.RecordOccurrences(ctx, repo, "sig", 1, time.Unix(400, 0)))
+	})
+
+	t.Run("TryLockExclusive", func(t *testing.T) {
+		s := newStore(t)
+		repo := source(t)
+		release, ok, err := s.TryLockSignature(ctx, repo, "sig")
+		require.NoError(t, err)
+		require.True(t, ok)
+		_, ok2, err := s.TryLockSignature(ctx, repo, "sig")
+		require.NoError(t, err)
+		assert.False(t, ok2)
+		release()
+		release3, ok3, err := s.TryLockSignature(ctx, repo, "sig")
+		require.NoError(t, err)
+		assert.True(t, ok3)
+		release3()
 	})
 
 	t.Run("LockAliveWhileHeld", func(t *testing.T) {

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+	"tailfix/internal/branchname"
 	"tailfix/internal/resilience"
 )
 
@@ -79,10 +80,9 @@ type IngestConfig struct {
 }
 
 type DetectConfig struct {
-	Window                 time.Duration `yaml:"window"`
-	MinEvents              int           `yaml:"min_events"`
-	ErrorRateThreshold     float64       `yaml:"error_rate_threshold"`
-	CriticalBurstThreshold int           `yaml:"critical_burst_threshold"`
+	Window         time.Duration `yaml:"window"`          // per-signature sliding window
+	MinOccurrences int           `yaml:"min_occurrences"` // occurrences within window before an incident fires
+	CollectFor     time.Duration `yaml:"collect_for"`     // wait after the threshold to gather more events
 }
 
 type LLMConfig struct {
@@ -98,6 +98,12 @@ type SCMConfig struct {
 	Repo       string `yaml:"repo"`
 	BaseBranch string `yaml:"base_branch"`
 	BaseURL    string `yaml:"base_url"` // empty = https://api.github.com; set for GitHub Enterprise
+
+	BranchTemplate string `yaml:"branch_template"`
+	BranchPrefix   string `yaml:"branch_prefix"`
+	Team           string `yaml:"team"`
+	Label          string `yaml:"label"`        // marks every tailfix PR and issue
+	IgnoreLabel    string `yaml:"ignore_label"` // on any item of a signature, silences it
 }
 
 type TargetConfig struct {
@@ -108,6 +114,97 @@ type TargetConfig struct {
 	LokiQuery  string `yaml:"loki_query"`
 	// LokiAuth overrides ingest.auth for this target's loki_url; nil inherits it.
 	LokiAuth *LokiAuthConfig `yaml:"loki_auth"`
+
+	// Naming and detection overrides; empty/zero inherits scm.* and detect.*.
+	Team           string `yaml:"team"`
+	BranchPrefix   string `yaml:"branch_prefix"`
+	BranchTemplate string `yaml:"branch_template"`
+	MinOccurrences int    `yaml:"min_occurrences"`
+}
+
+// Naming is the resolved branch/label configuration for one service.
+type Naming struct {
+	Template    branchname.Template
+	Prefix      string
+	Team        string
+	Label       string
+	IgnoreLabel string
+}
+
+func (c *Config) target(service string) *TargetConfig {
+	for i := range c.Targets {
+		if c.Targets[i].Service == service {
+			return &c.Targets[i]
+		}
+	}
+	return nil
+}
+
+// NamingFor resolves naming for service: target fields override scm.*.
+// Load has already validated every template, so parsing cannot fail here.
+func (c *Config) NamingFor(service string) Naming {
+	tmpl, prefix, team := c.SCM.BranchTemplate, c.SCM.BranchPrefix, c.SCM.Team
+	if t := c.target(service); t != nil {
+		if t.BranchTemplate != "" {
+			tmpl = t.BranchTemplate
+		}
+		if t.BranchPrefix != "" {
+			prefix = t.BranchPrefix
+		}
+		if t.Team != "" {
+			team = t.Team
+		}
+	}
+	parsed, _ := branchname.Parse(tmpl)
+	return Naming{Template: parsed, Prefix: prefix, Team: team, Label: c.SCM.Label, IgnoreLabel: c.SCM.IgnoreLabel}
+}
+
+// MinOccurrencesFor returns the detection threshold for service.
+func (c *Config) MinOccurrencesFor(service string) int {
+	if t := c.target(service); t != nil && t.MinOccurrences > 0 {
+		return t.MinOccurrences
+	}
+	return c.Detect.MinOccurrences
+}
+
+// validateNaming parses every template and renders a sample, so a bad
+// template or team fails at startup rather than when the first PR opens.
+func (c *Config) validateNaming() error {
+	services := []string{""}
+	for _, t := range c.Targets {
+		services = append(services, t.Service)
+	}
+	for _, svc := range services {
+		tmpl, prefix, team := c.SCM.BranchTemplate, c.SCM.BranchPrefix, c.SCM.Team
+		field := "scm"
+		if t := c.target(svc); svc != "" && t != nil {
+			field = fmt.Sprintf("targets[%s]", svc)
+			if t.BranchTemplate != "" {
+				tmpl = t.BranchTemplate
+			}
+			if t.BranchPrefix != "" {
+				prefix = t.BranchPrefix
+			}
+			if t.Team != "" {
+				team = t.Team
+			}
+			if t.MinOccurrences < 0 {
+				return fmt.Errorf("%s.min_occurrences must not be negative", field)
+			}
+		}
+		parsed, err := branchname.Parse(tmpl)
+		if err != nil {
+			return fmt.Errorf("%s.branch_template: %w", field, err)
+		}
+		if err := branchname.ValidateTeam(team); err != nil {
+			return fmt.Errorf("%s.team: %w", field, err)
+		}
+		sample := branchname.Vars{Prefix: prefix, Team: team, Signature: "abc123", Slug: "sample-slug", Service: svc, Date: time.Unix(0, 0)}
+		if _, err := parsed.Render(sample, 2); err != nil {
+			return fmt.Errorf("%s: %w", field, err)
+		}
+	}
+	return nil
 }
 
 // PipelineConfig bounds a single incident run.
@@ -168,8 +265,13 @@ func (c *Config) Validate() error {
 	default:
 		return fmt.Errorf("state.kind %q is not one of memory, postgres", c.State.Kind)
 	}
-	if c.Detect.ErrorRateThreshold < 0 || c.Detect.ErrorRateThreshold > 1 {
-		return fmt.Errorf("detect.error_rate_threshold must be between 0 and 1, got %g", c.Detect.ErrorRateThreshold)
+	if c.Detect.MinOccurrences < 1 {
+		return fmt.Errorf("detect.min_occurrences must be at least 1, got %d", c.Detect.MinOccurrences)
+	}
+	if c.SCM.BranchTemplate != "" || c.SCM.Team != "" {
+		if err := c.validateNaming(); err != nil {
+			return err
+		}
 	}
 	if c.SCM.Kind == "github" && (c.SCM.Owner == "" || c.SCM.Repo == "") {
 		return fmt.Errorf("scm.owner and scm.repo are required when scm.kind is %q", c.SCM.Kind)
@@ -183,10 +285,9 @@ func (c *Config) Validate() error {
 func defaults() Config {
 	return Config{
 		Detect: DetectConfig{
-			Window:                 60 * time.Second,
-			MinEvents:              5,
-			ErrorRateThreshold:     0.5,
-			CriticalBurstThreshold: 3,
+			Window:         5 * time.Minute,
+			MinOccurrences: 1,
+			CollectFor:     30 * time.Second,
 		},
 		Ingest: IngestConfig{
 			PollInterval: 5 * time.Second,
@@ -196,6 +297,13 @@ func defaults() Config {
 			PageLimit:    1000,
 		},
 		State: StateConfig{Kind: "memory"},
+		SCM: SCMConfig{
+			BranchTemplate: "{prefix}/{team}-{signature}-{slug}",
+			BranchPrefix:   "bug",
+			Team:           "TAILFIX",
+			Label:          "tailfix",
+			IgnoreLabel:    "tailfix:ignore",
+		},
 		LLM: LLMConfig{
 			Timeout: 2 * time.Minute,
 		},

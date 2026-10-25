@@ -6,9 +6,7 @@ ingest:
 
 detect:
   window: 30s
-  min_events: 3
-  error_rate_threshold: 0.6
-  critical_burst_threshold: 2
+  min_occurrences: 2
 
 llm:
   kind: anthropic

@@ -4,102 +4,117 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"tailfix/internal/stacktrace"
 )
 
-func TestParseJavaStacktrace(t *testing.T) {
-	msg := `java.lang.NullPointerException: Cannot invoke method toString() on null object
-	at com.example.service.UserService.processUser(UserService.java:42)
-	at com.example.controller.UserController.getUser(UserController.java:17)
-	at sun.reflect.NativeMethodAccessorImpl.invoke0(Native Method)`
-
-	frames := stacktrace.Parse(msg)
-	assert.Len(t, frames, 2)
-	assert.Equal(t, "src/main/java/com/example/service/UserService.java", frames[0].File)
-	assert.Equal(t, 42, frames[0].Line)
-	assert.Equal(t, "src/main/java/com/example/controller/UserController.java", frames[1].File)
-	assert.Equal(t, 17, frames[1].Line)
+func TestParseJava(t *testing.T) {
+	tr := stacktrace.Parse("java.lang.NullPointerException: x\n" +
+		"\tat com.acme.user.UserService.findByUser(UserService.java:42)\n" +
+		"\tat com.acme.api.UserController.get(UserController.java:17)\n" +
+		"\tat sun.reflect.NativeMethodAccessorImpl.invoke0(Native Method)")
+	assert.Equal(t, "NullPointerException", tr.ErrorType)
+	require.Len(t, tr.Frames, 2)
+	assert.Equal(t, stacktrace.Frame{File: "com/acme/user/UserService.java", Function: "UserService.findByUser", Line: 42}, tr.Frames[0])
+	assert.Equal(t, "com/acme/api/UserController.java", tr.Frames[1].File)
 }
 
-func TestParseTypeScriptStacktrace(t *testing.T) {
-	msg := `TypeError: Cannot read properties of undefined (reading 'id')
-    at Object.<anonymous> (/app/src/services/UserService.ts:42:15)
-    at Module._compile (/app/node_modules/ts-node/dist/index.js:439:23)
-    at Object.Module._extensions..js (/app/node_modules/ts-node/dist/index.js:442:10)`
-
-	frames := stacktrace.Parse(msg)
-	assert.Len(t, frames, 1) // node_modules filtered
-	assert.Equal(t, "src/services/UserService.ts", frames[0].File)
-	assert.Equal(t, 42, frames[0].Line)
+func TestParseJavaCausedByRootCause(t *testing.T) {
+	tr := stacktrace.Parse("2026-10-25 ERROR 1 --- [x] o.a.c.c.C.[dispatcherServlet] : Servlet.service() failed\n" +
+		"org.springframework.web.util.NestedServletException: Request processing failed\n" +
+		"\tat org.springframework.web.servlet.FrameworkServlet.processRequest(FrameworkServlet.java:1014)\n" +
+		"\tat javax.servlet.http.HttpServlet.service(HttpServlet.java:665)\n" +
+		"Caused by: java.lang.IllegalStateException: boom\n" +
+		"\tat com.acme.order.OrderService.place(OrderService.java:88)\n" +
+		"\tat com.acme.order.OrderController.post(OrderController.java:21)\n" +
+		"\t... 40 more")
+	assert.Equal(t, "IllegalStateException", tr.ErrorType)
+	require.NotEmpty(t, tr.Frames)
+	assert.Equal(t, "com/acme/order/OrderService.java", tr.Frames[0].File)
+	assert.Equal(t, "OrderService.place", tr.Frames[0].Function)
+	assert.Len(t, tr.Frames, 4, "root-cause frames first, then outer frames")
+	assert.Equal(t, "org/springframework/web/servlet/FrameworkServlet.java", tr.Frames[2].File)
 }
 
-func TestParsePythonTraceback(t *testing.T) {
-	msg := `Traceback (most recent call last):
-  File "src/services/user_service.py", line 42, in get_user
-  File "src/db/repository.py", line 17, in find_by_id
-  File "/usr/lib/python3.11/site-packages/sqlalchemy/orm/query.py", line 5, in all`
-
-	frames := stacktrace.Parse(msg)
-	assert.Len(t, frames, 2) // site-packages filtered
-	assert.Equal(t, "src/services/user_service.py", frames[0].File)
-	assert.Equal(t, 42, frames[0].Line)
-	assert.Equal(t, "src/db/repository.py", frames[1].File)
-	assert.Equal(t, 17, frames[1].Line)
+func TestParseJavaInnerClassAndLambda(t *testing.T) {
+	tr := stacktrace.Parse("java.lang.RuntimeException\n" +
+		"\tat com.acme.Outer$Inner.run(Outer.java:5)\n" +
+		"\tat com.acme.Svc.lambda$handle$0(Svc.java:9)")
+	require.Len(t, tr.Frames, 2)
+	assert.Equal(t, stacktrace.Frame{File: "com/acme/Outer.java", Function: "Outer$Inner.run", Line: 5}, tr.Frames[0])
+	assert.Equal(t, "Svc.lambda$handle$0", tr.Frames[1].Function)
+	assert.Equal(t, "RuntimeException", tr.ErrorType)
 }
 
-func TestParseGoStacktrace(t *testing.T) {
-	msg := `goroutine 1 [running]:
-main.handler(...)
-	src/handlers/user.go:42 +0x68
-src/middleware/auth.go:17 +0x1a4
-net/http/server.go:3086 +0x5`
-
-	frames := stacktrace.Parse(msg)
-	assert.GreaterOrEqual(t, len(frames), 2)
-	assert.Equal(t, "src/handlers/user.go", frames[0].File)
-	assert.Equal(t, 42, frames[0].Line)
-	assert.Equal(t, "src/middleware/auth.go", frames[1].File)
-	assert.Equal(t, 17, frames[1].Line)
+func TestParseKotlin(t *testing.T) {
+	tr := stacktrace.Parse("java.lang.IllegalStateException: x\n" +
+		"\tat com.acme.orders.OrderRepo.save(OrderRepo.kt:12)\n" +
+		"\tat com.acme.orders.UtilsKt.helper(Utils.kt:3)")
+	require.Len(t, tr.Frames, 2)
+	assert.Equal(t, "com/acme/orders/OrderRepo.kt", tr.Frames[0].File)
+	assert.Equal(t, "com/acme/orders/Utils.kt", tr.Frames[1].File)
+	assert.Equal(t, "UtilsKt.helper", tr.Frames[1].Function)
 }
 
-func TestParseKotlinStacktrace(t *testing.T) {
-	msg := `kotlin.NullPointerException
-	at com.example.service.PaymentService.process(PaymentService.kt:55)
-	at com.example.controller.PaymentController.pay(PaymentController.kt:22)`
-
-	frames := stacktrace.Parse(msg)
-	assert.Len(t, frames, 2)
-	assert.Equal(t, "src/main/kotlin/com/example/service/PaymentService.kt", frames[0].File)
-	assert.Equal(t, 55, frames[0].Line)
+func TestParseNode(t *testing.T) {
+	tr := stacktrace.Parse("TypeError: Cannot read properties of undefined (reading 'id')\n" +
+		"    at addItem (/app/src/cart.ts:12:5)\n" +
+		"    at async handler (/app/src/api.ts:8:3)\n" +
+		"    at /app/dist/x.js:3:9\n" +
+		"    at Module._compile (node:internal/modules/cjs/loader:1256:14)\n" +
+		"    at file:///app/src/esm.mjs:4:1")
+	assert.Equal(t, "TypeError", tr.ErrorType)
+	assert.Equal(t, []stacktrace.Frame{
+		{File: "/app/src/cart.ts", Function: "addItem", Line: 12},
+		{File: "/app/src/api.ts", Function: "handler", Line: 8},
+		{File: "/app/dist/x.js", Function: "", Line: 3},
+		{File: "/app/src/esm.mjs", Function: "", Line: 4},
+	}, tr.Frames)
 }
 
-func TestParseDeduplicatesFrames(t *testing.T) {
-	msg := `java.lang.NullPointerException
-	at com.example.Service.method(Service.java:10)
-	at com.example.Service.method(Service.java:10)
-	at com.example.Service.other(Service.java:20)`
+func TestParsePython(t *testing.T) {
+	tr := stacktrace.Parse("Traceback (most recent call last):\n" +
+		"  File \"/app/billing/api.py\", line 10, in post\n" +
+		"    charge(x)\n" +
+		"  File \"/app/billing/charge.py\", line 31, in charge\n" +
+		"    d['x']\n" +
+		"KeyError: 'x'")
+	assert.Equal(t, "KeyError", tr.ErrorType)
+	assert.Equal(t, []stacktrace.Frame{
+		{File: "/app/billing/charge.py", Function: "charge", Line: 31},
+		{File: "/app/billing/api.py", Function: "post", Line: 10},
+	}, tr.Frames, "innermost frame first")
 
-	frames := stacktrace.Parse(msg)
-	assert.Len(t, frames, 2)
-	assert.Equal(t, "src/main/java/com/example/Service.java", frames[0].File)
-	assert.Equal(t, 10, frames[0].Line)
+	tr = stacktrace.Parse("ERROR:root:failed\nTraceback (most recent call last):\n" +
+		"  File \"/app/x.py\", line 1, in f\n" +
+		"requests.exceptions.ConnectionError: HTTPSConnectionPool(host='x')")
+	assert.Equal(t, "ConnectionError", tr.ErrorType)
 }
 
-func TestParseCapsAtThreeFrames(t *testing.T) {
-	msg := `java.lang.RuntimeException
-	at com.example.A.a(A.java:1)
-	at com.example.B.b(B.java:2)
-	at com.example.C.c(C.java:3)
-	at com.example.D.d(D.java:4)`
+func TestParseGoPanic(t *testing.T) {
+	tr := stacktrace.Parse("panic: runtime error: invalid memory address or nil pointer dereference\n" +
+		"[signal SIGSEGV: segmentation violation code=0x1 addr=0x0 pc=0x1]\n" +
+		"\n" +
+		"goroutine 1 [running]:\n" +
+		"main.(*Handler).ServeHTTP(0x0, {0x0, 0x0})\n" +
+		"\t/app/internal/http/handler.go:42 +0x1d\n" +
+		"net/http.serverHandler.ServeHTTP({0x1})\n" +
+		"\t/usr/local/go/src/net/http/server.go:2936 +0x2")
+	assert.Equal(t, "nil pointer dereference", tr.ErrorType)
+	require.Len(t, tr.Frames, 2)
+	assert.Equal(t, stacktrace.Frame{File: "/app/internal/http/handler.go", Function: "(*Handler).ServeHTTP", Line: 42}, tr.Frames[0])
+	assert.Equal(t, "serverHandler.ServeHTTP", tr.Frames[1].Function)
 
-	frames := stacktrace.Parse(msg)
-	assert.Len(t, frames, 3)
+	assert.Equal(t, "index out of range", stacktrace.Parse("panic: runtime error: index out of range [5] with length 3\n\ngoroutine 1 [running]:").ErrorType)
+	assert.Equal(t, "panic", stacktrace.Parse("panic: something custom\n\ngoroutine 1 [running]:").ErrorType)
 }
 
-func TestParseEmptyMessage(t *testing.T) {
-	assert.Empty(t, stacktrace.Parse(""))
-}
+func TestParseNoTrace(t *testing.T) {
+	tr := stacktrace.Parse("ERROR db: connection refused")
+	assert.Equal(t, "", tr.ErrorType)
+	assert.Empty(t, tr.Frames)
 
-func TestParseNoStacktrace(t *testing.T) {
-	assert.Empty(t, stacktrace.Parse("user alice logged in successfully"))
+	tr = stacktrace.Parse("ERROR com.acme.X - java.sql.SQLException: timeout")
+	assert.Equal(t, "SQLException", tr.ErrorType)
+	assert.Empty(t, tr.Frames)
 }

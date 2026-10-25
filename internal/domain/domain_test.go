@@ -26,14 +26,14 @@ func TestLogEventFields(t *testing.T) {
 func TestIncidentFields(t *testing.T) {
 	now := time.Now()
 	inc := domain.Incident{
-		ID:        "inc-001",
-		Service:   "user-service",
-		StartedAt: now,
-		Events:    []domain.LogEvent{{Level: "error"}},
-		ErrorRate: 0.75,
+		ID:          "inc-001",
+		Service:     "user-service",
+		StartedAt:   now,
+		Events:      []domain.LogEvent{{Level: "error"}},
+		Occurrences: 3,
 	}
 	assert.Equal(t, "inc-001", inc.ID)
-	assert.InDelta(t, 0.75, inc.ErrorRate, 0.001)
+	assert.Equal(t, 3, inc.Occurrences)
 	assert.Len(t, inc.Events, 1)
 }
 

@@ -7,4 +7,6 @@ type ChangeSet struct {
 	Files      map[string]string // path → full new content
 	PRTitle    string
 	PRBody     string
+	Branch     string   // head branch name, deterministic per signature and attempt
+	Labels     []string // added to the PR after it opens
 }

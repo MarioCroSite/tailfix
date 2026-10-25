@@ -43,10 +43,36 @@ type Pipeline struct {
 	llm      ports.LLMProvider
 	target   ports.PRTarget
 	status   ports.StatusReporter
-	fetcher  ports.FileFetcher // nil = only incident source files are editable
+	fetcher  ports.FileFetcher  // nil = only incident source files are editable
+	issues   ports.IssueTracker // nil = no issue when the run ends without a PR
 	attempts int
 	log      *slog.Logger
 }
+
+// Publish describes how a run's outcome is published on GitHub.
+type Publish struct {
+	Branch      string
+	TitlePrefix string   // e.g. "[PAY-3f9a1c] "
+	Header      string   // previous-item sentence; "" when there is none
+	Marker      string   // hidden signature marker, last line of every body
+	Labels      []string // added to the PR or issue
+	// Recheck runs right before opening a PR; skip=true abandons the PR
+	// (e.g. a fast human or another instance opened one meanwhile).
+	Recheck func(ctx context.Context) (skip bool, reason string, err error)
+}
+
+// Result is what a run produced. LLM or GitHub failures are returned as errors instead.
+type Result struct {
+	PR      *domain.ItemRef
+	Issue   *domain.ItemRef
+	Skipped string // why no PR was opened, when none was
+}
+
+// Limits for the sample events quoted in an issue body.
+const (
+	issueSampleEvents = 3
+	issueSampleChars  = 4000
+)
 
 type Option func(*Pipeline)
 
@@ -62,6 +88,12 @@ func WithRemediationAttempts(n int) Option {
 			p.attempts = n
 		}
 	}
+}
+
+// WithIssueTracker opens a GitHub issue with the analysis when a run ends
+// without a PR (not a code fix, or no valid fix found).
+func WithIssueTracker(t ports.IssueTracker) Option {
+	return func(p *Pipeline) { p.issues = t }
 }
 
 func WithLogger(log *slog.Logger) Option {
@@ -82,26 +114,26 @@ func New(provider ports.LLMProvider, target ports.PRTarget, status ports.StatusR
 	return p
 }
 
-func (p *Pipeline) Run(ctx context.Context, inc domain.Incident) error {
+func (p *Pipeline) Run(ctx context.Context, inc domain.Incident, pub Publish) (Result, error) {
 	ctx = obs.WithFlowID(ctx, "flow-"+inc.ID)
 	log := obs.LoggerFrom(ctx, p.log)
 
 	p.status.Detected(inc)
-	log.Info("pipeline started", "incident_id", inc.ID, "service", inc.Service)
+	log.Info("pipeline started", "incident_id", inc.ID, "service", inc.Service, "signature", inc.SignatureShort)
 
 	triage, err := p.triage(ctx, inc)
 	if err != nil {
-		return fmt.Errorf("triage: %w", err)
+		return Result{}, fmt.Errorf("triage: %w", err)
 	}
 	if !triage.Actionable {
 		p.status.Skipped(inc.ID, triage.Summary)
 		log.Info("pipeline skipped", "reason", triage.Summary)
-		return nil
+		return p.noFix(ctx, inc, pub, notACodeFix, triage.Summary, "", triage.Summary)
 	}
 
 	analysis, err := p.analyse(ctx, inc, triage)
 	if err != nil {
-		return fmt.Errorf("analysis: %w", err)
+		return Result{}, fmt.Errorf("analysis: %w", err)
 	}
 	p.status.Planned(analysis.Plan)
 	log.Info("pipeline analysis complete", "plan", analysis.Plan)
@@ -111,23 +143,113 @@ func (p *Pipeline) Run(ctx context.Context, inc domain.Incident) error {
 		reason := "no editable source files: " + analysis.RootCause + " — " + analysis.Plan
 		p.status.Skipped(inc.ID, reason)
 		log.Info("pipeline skipped", "reason", reason)
-		return nil
+		return p.noFix(ctx, inc, pub, notACodeFix, analysis.RootCause, analysis.Plan, reason)
 	}
 
 	p.status.Fixing()
-	cs, done, err := p.remediate(ctx, inc, analysis, files)
-	if err != nil || done {
-		return err
-	}
-
-	prURL, err := p.target.OpenDraftPR(ctx, cs)
+	cs, outcome, err := p.remediate(ctx, inc, analysis, files)
 	if err != nil {
-		return fmt.Errorf("open PR: %w", err)
+		return Result{}, err
 	}
-	p.status.Done(prURL)
-	log.Info("pipeline done", "pr_url", prURL)
+	switch outcome {
+	case noEdits:
+		return p.noFix(ctx, inc, pub, notACodeFix, analysis.RootCause, analysis.Plan, "no source fix: "+analysis.RootCause)
+	case exhausted:
+		return p.noFix(ctx, inc, pub, noValidFix, analysis.RootCause, analysis.Plan, "remediation failed")
+	}
 
-	return nil
+	if pub.Recheck != nil {
+		skip, reason, err := pub.Recheck(ctx)
+		if err != nil {
+			return Result{}, fmt.Errorf("re-check before opening PR: %w", err)
+		}
+		if skip {
+			log.Info("pipeline skipped before opening PR", "reason", reason)
+			return Result{Skipped: reason}, nil
+		}
+	}
+	cs.Branch = pub.Branch
+	cs.Labels = pub.Labels
+	cs.PRTitle = pub.TitlePrefix + cs.PRTitle
+	cs.PRBody = joinParagraphs(pub.Header, cs.PRBody, pub.Marker)
+
+	pr, err := p.target.OpenDraftPR(ctx, cs)
+	if err != nil {
+		return Result{}, fmt.Errorf("open PR: %w", err)
+	}
+	p.status.Done(pr.URL)
+	log.Info("pipeline done", "pr_url", pr.URL)
+	return Result{PR: &pr}, nil
+}
+
+type noFixKind int
+
+const (
+	notACodeFix noFixKind = iota
+	noValidFix
+)
+
+// noFix ends a run without a PR, opening an issue with the analysis when an
+// issue tracker is configured.
+func (p *Pipeline) noFix(ctx context.Context, inc domain.Incident, pub Publish, kind noFixKind, rootCause, action, reason string) (Result, error) {
+	if p.issues == nil {
+		return Result{Skipped: reason}, nil
+	}
+	title := "Not a code fix: "
+	verdict := fmt.Sprintf("tailfix analysed this error (seen %d×) and concluded it is not fixable in source code.", inc.Occurrences)
+	if kind == noValidFix {
+		title = "No valid fix found: "
+		verdict = fmt.Sprintf("tailfix analysed this error (seen %d×) but could not produce a valid fix within %d attempts.", inc.Occurrences, p.attempts)
+	}
+	if action == "" {
+		action = "—"
+	}
+	body := joinParagraphs(
+		pub.Header,
+		verdict,
+		"**Root cause:** "+rootCause,
+		"**Suggested action:** "+action,
+		sampleEvents(inc.Events),
+		pub.Marker,
+	)
+	ref, err := p.issues.OpenIssue(ctx, ports.IssueRequest{Title: pub.TitlePrefix + title + inc.Pattern, Body: body, Labels: pub.Labels})
+	if err != nil {
+		return Result{}, fmt.Errorf("open issue: %w", err)
+	}
+	obs.LoggerFrom(ctx, p.log).Info("pipeline opened issue", "issue_url", ref.URL, "reason", reason)
+	return Result{Issue: &ref, Skipped: reason}, nil
+}
+
+// sampleEvents quotes the newest few (already redacted) events, bounded in size.
+func sampleEvents(events []domain.LogEvent) string {
+	if len(events) == 0 {
+		return ""
+	}
+	if len(events) > issueSampleEvents {
+		events = events[len(events)-issueSampleEvents:]
+	}
+	var b strings.Builder
+	for _, e := range events {
+		b.WriteString(e.Message)
+		b.WriteString("\n")
+	}
+	text := b.String()
+	if len(text) > issueSampleChars {
+		text = text[:issueSampleChars] + "\n…\n"
+	}
+	// A log line must not be able to close the fence.
+	text = strings.ReplaceAll(text, "~~~", "~ ~ ~")
+	return "**Sample events:**\n~~~\n" + text + "~~~"
+}
+
+func joinParagraphs(parts ...string) string {
+	var kept []string
+	for _, p := range parts {
+		if strings.TrimSpace(p) != "" {
+			kept = append(kept, p)
+		}
+	}
+	return strings.Join(kept, "\n\n")
 }
 
 // editableFiles returns the files the patch may modify: incident source files
@@ -168,10 +290,17 @@ func (p *Pipeline) editableFiles(ctx context.Context, inc domain.Incident, analy
 	return files
 }
 
+type remediationOutcome int
+
+const (
+	patched   remediationOutcome = iota
+	noEdits                      // the model found no source fix
+	exhausted                    // no valid patch within p.attempts
+)
+
 // remediate asks the LLM for edits and validates them, feeding diagnostics
-// back for up to p.attempts calls. done=true means the run ended without a PR
-// and without an error (the model found no source fix).
-func (p *Pipeline) remediate(ctx context.Context, inc domain.Incident, analysis domain.Analysis, files []domain.SourceFile) (domain.ChangeSet, bool, error) {
+// back for up to p.attempts calls. Errors are reserved for failed LLM calls.
+func (p *Pipeline) remediate(ctx context.Context, inc domain.Incident, analysis domain.Analysis, files []domain.SourceFile) (domain.ChangeSet, remediationOutcome, error) {
 	log := obs.LoggerFrom(ctx, p.log)
 	originals := make(map[string]string, len(files))
 	for _, f := range files {
@@ -194,7 +323,7 @@ func (p *Pipeline) remediate(ctx context.Context, inc domain.Incident, analysis 
 			continue
 		}
 		if err != nil {
-			return domain.ChangeSet{}, false, fmt.Errorf("remediation: %w", err)
+			return domain.ChangeSet{}, patched, fmt.Errorf("remediation: %w", err)
 		}
 
 		var pt domain.Patch
@@ -207,7 +336,7 @@ func (p *Pipeline) remediate(ctx context.Context, inc domain.Incident, analysis 
 			reason := "no source fix: " + analysis.RootCause + " — " + analysis.Plan
 			p.status.Skipped(inc.ID, reason)
 			log.Info("pipeline skipped", "reason", reason)
-			return domain.ChangeSet{}, true, nil
+			return domain.ChangeSet{}, noEdits, nil
 		}
 
 		changed, vDiags := patch.Validate(originals, pt.Edits)
@@ -220,12 +349,13 @@ func (p *Pipeline) remediate(ctx context.Context, inc domain.Incident, analysis 
 		if title == "" {
 			title = "fix: tailfix remediation for " + inc.ID
 		}
-		return domain.ChangeSet{IncidentID: inc.ID, Files: changed, PRTitle: title, PRBody: pt.PRBody}, false, nil
+		return domain.ChangeSet{IncidentID: inc.ID, Files: changed, PRTitle: title, PRBody: pt.PRBody}, patched, nil
 	}
 
 	summary := strings.Join(diags, "; ")
 	p.status.Skipped(inc.ID, "remediation failed: "+summary)
-	return domain.ChangeSet{}, false, fmt.Errorf("remediation failed after %d attempts: %s", p.attempts, summary)
+	log.Warn("remediation failed", "attempts", p.attempts, "diagnostics", summary)
+	return domain.ChangeSet{}, exhausted, nil
 }
 
 func (p *Pipeline) triage(ctx context.Context, inc domain.Incident) (domain.TriageResult, error) {

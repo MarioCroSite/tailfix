@@ -17,11 +17,18 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"tailfix/internal/domain"
 	"tailfix/internal/ports"
 )
 
 //go:embed migrations/*.sql
 var migrationsFS embed.FS
+
+// defaultMaxConns sizes the pool for one connection per Loki source lock,
+// one per concurrent pipeline's signature lock, and short queries; pgx's own
+// default (max(4, NumCPU)) can run dry and stall the agent. A DSN setting
+// pool_max_conns wins.
+const defaultMaxConns = 20
 
 // migrationLockKey serialises migrations when several instances start together.
 const migrationLockKey int64 = 0x7461696c666978 // "tailfix"
@@ -37,6 +44,9 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 	cfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
 		return nil, errors.New("postgres: invalid TAILFIX_DATABASE_URL")
+	}
+	if !strings.Contains(dsn, "pool_max_conns") && cfg.MaxConns < defaultMaxConns {
+		cfg.MaxConns = defaultMaxConns
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
@@ -200,4 +210,97 @@ func (l *sourceLock) Release() {
 		return
 	}
 	l.conn.Release()
+}
+
+func (s *Store) RecordItem(ctx context.Context, repo, sig string, item domain.ItemRef) error {
+	_, err := s.pool.Exec(ctx, `INSERT INTO signature_items (repo, signature, number, url, is_pr) VALUES ($1, $2, $3, $4, $5)
+		ON CONFLICT (repo, signature, number) DO UPDATE SET url = EXCLUDED.url, is_pr = EXCLUDED.is_pr`,
+		repo, sig, item.Number, item.URL, item.IsPR)
+	if err != nil {
+		return fmt.Errorf("postgres: record item: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) Items(ctx context.Context, repo, sig string) ([]domain.ItemRef, error) {
+	rows, err := s.pool.Query(ctx, `SELECT number, url, is_pr FROM signature_items
+		WHERE repo = $1 AND signature = $2 ORDER BY number`, repo, sig)
+	if err != nil {
+		return nil, fmt.Errorf("postgres: items: %w", err)
+	}
+	defer rows.Close()
+	var out []domain.ItemRef
+	for rows.Next() {
+		var it domain.ItemRef
+		if err := rows.Scan(&it.Number, &it.URL, &it.IsPR); err != nil {
+			return nil, fmt.Errorf("postgres: items: %w", err)
+		}
+		out = append(out, it)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("postgres: items: %w", err)
+	}
+	return out, nil
+}
+
+func (s *Store) SetBackoff(ctx context.Context, repo, sig string, until time.Time) error {
+	_, err := s.pool.Exec(ctx, `INSERT INTO signature_backoff (repo, signature, until_ns) VALUES ($1, $2, $3)
+		ON CONFLICT (repo, signature) DO UPDATE SET until_ns = EXCLUDED.until_ns`, repo, sig, until.UnixNano())
+	if err != nil {
+		return fmt.Errorf("postgres: set backoff: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) Backoff(ctx context.Context, repo, sig string) (time.Time, bool, error) {
+	var ns int64
+	err := s.pool.QueryRow(ctx, `SELECT until_ns FROM signature_backoff WHERE repo = $1 AND signature = $2`, repo, sig).Scan(&ns)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return time.Time{}, false, nil
+	}
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("postgres: backoff: %w", err)
+	}
+	return time.Unix(0, ns), true, nil
+}
+
+func (s *Store) RecordOccurrences(ctx context.Context, repo, sig string, n int, at time.Time) error {
+	_, err := s.pool.Exec(ctx, `INSERT INTO signature_occurrences (repo, signature, first_seen, last_seen, total)
+		VALUES ($1, $2, $3, $3, $4)
+		ON CONFLICT (repo, signature) DO UPDATE SET last_seen = EXCLUDED.last_seen,
+			total = signature_occurrences.total + EXCLUDED.total`, repo, sig, at, n)
+	if err != nil {
+		return fmt.Errorf("postgres: record occurrences: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) PruneOccurrences(ctx context.Context, before time.Time) error {
+	if _, err := s.pool.Exec(ctx, `DELETE FROM signature_occurrences WHERE last_seen < $1`, before); err != nil {
+		return fmt.Errorf("postgres: prune occurrences: %w", err)
+	}
+	return nil
+}
+
+// TryLockSignature takes a non-blocking session-level advisory lock on a
+// dedicated pooled connection, so two instances never run one signature at once.
+func (s *Store) TryLockSignature(ctx context.Context, repo, sig string) (func(), bool, error) {
+	conn, err := s.pool.Acquire(ctx)
+	if err != nil {
+		return nil, false, fmt.Errorf("postgres: acquire connection: %w", err)
+	}
+	h := fnv.New64a()
+	h.Write([]byte("tailfix:signature:" + repo + "\x00" + sig))
+	key := int64(h.Sum64())
+	var ok bool
+	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, key).Scan(&ok); err != nil {
+		_ = conn.Hijack().Close(context.Background())
+		return nil, false, fmt.Errorf("postgres: signature lock: %w", err)
+	}
+	if !ok {
+		conn.Release()
+		return nil, false, nil
+	}
+	l := &sourceLock{conn: conn, key: key}
+	return l.Release, true, nil
 }

@@ -20,12 +20,14 @@ func TestStatusPrinterDetected(t *testing.T) {
 		Events: []domain.LogEvent{
 			{Timestamp: time.Now(), Level: "error", Message: "NullPointerException"},
 		},
-		ErrorRate: 0.75,
+		Occurrences:    75,
+		SignatureShort: "3f9a1c",
 	}
 	sp.Detected(inc)
 	out := buf.String()
 	assert.True(t, strings.Contains(out, "user-service"), "should mention service")
-	assert.True(t, strings.Contains(out, "75"), "should mention error rate")
+	assert.True(t, strings.Contains(out, "75 occurrences"), "should mention occurrences")
+	assert.True(t, strings.Contains(out, "3f9a1c"), "should mention the signature")
 }
 
 func TestStatusPrinterPlanned(t *testing.T) {

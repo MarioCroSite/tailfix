@@ -12,16 +12,26 @@ ingest:
   #   kind: none         # none | basic | bearer
 
 detect:
-  window: 60s
-  min_events: 5
-  error_rate_threshold: 0.5
-  critical_burst_threshold: 3
+  window: 5m              # per-signature window
+  min_occurrences: 1      # occurrences of one error within window before tailfix reacts
+  collect_for: 30s        # then gather more events of that error before analysing
 
 llm:
   kind: stub
 
 scm:
   kind: nop
+  # branch_template: "{prefix}/{team}-{signature}-{slug}"   # e.g. bug/PAY-3f9a1c-nullpointer-findbyuser
+  # branch_prefix: bug
+  # team: TAILFIX
+  # label: tailfix              # marks every tailfix PR and issue
+  # ignore_label: tailfix:ignore
+
+# targets:
+#   - service: payment-api
+#     repo_url: https://github.com/acme/payments
+#     team: PAY
+#     min_occurrences: 3        # noisy service: wait for 3 occurrences
 
 # state:
 #   kind: memory         # memory | postgres (needs TAILFIX_DATABASE_URL)

@@ -11,11 +11,12 @@ import (
 func triageRequest(inc domain.Incident) ports.LLMRequest {
 	return ports.LLMRequest{
 		System: "You are an SRE triage agent. Classify whether this incident warrants automated remediation and estimate its severity.",
-		User: fmt.Sprintf("Service: %s\nError pattern: %s\nSummary: %s\nError rate: %.0f%%\nEvent count: %d",
+		User: fmt.Sprintf("Service: %s\nError type: %s\nError pattern: %s\nSummary: %s\nOccurrences: %d\nEvent count: %d",
 			inc.Service,
+			inc.ErrorType,
 			inc.Pattern,
 			inc.Summary,
-			inc.ErrorRate*100,
+			inc.Occurrences,
 			len(inc.Events),
 		),
 	}

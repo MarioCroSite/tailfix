@@ -21,8 +21,7 @@ func TestLoadValid(t *testing.T) {
 	assert.Equal(t, 10*time.Second, cfg.Ingest.PollInterval)
 
 	assert.Equal(t, 30*time.Second, cfg.Detect.Window)
-	assert.Equal(t, 3, cfg.Detect.MinEvents)
-	assert.InDelta(t, 0.6, cfg.Detect.ErrorRateThreshold, 0.001)
+	assert.Equal(t, 2, cfg.Detect.MinOccurrences)
 
 	assert.Equal(t, "anthropic", cfg.LLM.Kind)
 	assert.Equal(t, "claude-sonnet-4-6", cfg.LLM.Model)
@@ -35,10 +34,14 @@ func TestLoadDefaults(t *testing.T) {
 	cfg, err := config.Load("testdata/empty.yaml")
 	require.NoError(t, err)
 
-	assert.Equal(t, 60*time.Second, cfg.Detect.Window)
-	assert.Equal(t, 5, cfg.Detect.MinEvents)
-	assert.InDelta(t, 0.5, cfg.Detect.ErrorRateThreshold, 0.001)
-	assert.Equal(t, 3, cfg.Detect.CriticalBurstThreshold)
+	assert.Equal(t, 5*time.Minute, cfg.Detect.Window)
+	assert.Equal(t, 1, cfg.Detect.MinOccurrences)
+	assert.Equal(t, 30*time.Second, cfg.Detect.CollectFor)
+	assert.Equal(t, "{prefix}/{team}-{signature}-{slug}", cfg.SCM.BranchTemplate)
+	assert.Equal(t, "bug", cfg.SCM.BranchPrefix)
+	assert.Equal(t, "TAILFIX", cfg.SCM.Team)
+	assert.Equal(t, "tailfix", cfg.SCM.Label)
+	assert.Equal(t, "tailfix:ignore", cfg.SCM.IgnoreLabel)
 	assert.Equal(t, 5*time.Second, cfg.Ingest.PollInterval)
 	assert.Equal(t, resilience.DefaultConfig(), cfg.Resilience)
 	assert.Equal(t, 2*time.Minute, cfg.LLM.Timeout)
@@ -149,19 +152,10 @@ func TestValidateLokiRequiresQuery(t *testing.T) {
 	assert.Contains(t, err.Error(), "ingest.query")
 }
 
-func TestValidateRejectsInvalidErrorRateThreshold(t *testing.T) {
-	cfg := &config.Config{
-		Detect: config.DetectConfig{ErrorRateThreshold: 1.5},
-	}
-	err := cfg.Validate()
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "error_rate_threshold")
-}
-
 func TestValidatePassesForNonLokiIngest(t *testing.T) {
 	cfg := &config.Config{
 		Ingest:   config.IngestConfig{Kind: "nop"},
-		Detect:   config.DetectConfig{ErrorRateThreshold: 0.5},
+		Detect:   config.DetectConfig{MinOccurrences: 1},
 		Pipeline: config.PipelineConfig{RemediationAttempts: 2},
 	}
 	assert.NoError(t, cfg.Validate())
@@ -259,4 +253,64 @@ func TestSecretEnvName(t *testing.T) {
 	for _, tc := range cases {
 		assert.Equal(t, tc.want, tc.auth.SecretEnvName(), "%+v", tc.auth)
 	}
+}
+
+func TestLoadRejectsRemovedDetectKeys(t *testing.T) {
+	for _, key := range []string{"min_events", "error_rate_threshold", "critical_burst_threshold"} {
+		_, err := config.Load(writeConfig(t, "detect:\n  "+key+": 1\n"))
+		require.Error(t, err, key)
+		assert.Contains(t, err.Error(), key)
+	}
+}
+
+func TestNamingForInheritsAndOverrides(t *testing.T) {
+	cfg, err := config.Load(writeConfig(t, `
+scm:
+  team: ACME
+targets:
+  - service: payment-api
+    repo_url: https://github.com/acme/payments
+    team: PAY
+    branch_prefix: fix
+`))
+	require.NoError(t, err)
+	n := cfg.NamingFor("payment-api")
+	assert.Equal(t, "PAY", n.Team)
+	assert.Equal(t, "fix", n.Prefix)
+	assert.Equal(t, "{prefix}/{team}-{signature}-{slug}", n.Template.String())
+	assert.Equal(t, "tailfix", n.Label)
+	assert.Equal(t, "tailfix:ignore", n.IgnoreLabel)
+
+	other := cfg.NamingFor("other")
+	assert.Equal(t, "ACME", other.Team)
+	assert.Equal(t, "bug", other.Prefix)
+}
+
+func TestValidateNaming(t *testing.T) {
+	cases := map[string]string{
+		"scm template without signature": "scm:\n  branch_template: \"bug/{team}\"\n",
+		"target unknown variable":        "targets:\n  - service: s\n    repo_url: https://github.com/o/r\n    branch_template: \"x/{ticket}-{signature}\"\n",
+		"target lowercase team":          "targets:\n  - service: s\n    repo_url: https://github.com/o/r\n    team: pay\n",
+		"scm team with space":            "scm:\n  team: \"TEAM 1\"\n",
+		"invalid rendered ref":           "scm:\n  branch_prefix: \"bad prefix\"\n",
+	}
+	for name, yaml := range cases {
+		_, err := config.Load(writeConfig(t, yaml))
+		assert.Error(t, err, name)
+	}
+}
+
+func TestMinOccurrencesFor(t *testing.T) {
+	cfg, err := config.Load(writeConfig(t, `
+targets:
+  - service: noisy
+    repo_url: https://github.com/o/r
+    min_occurrences: 3
+`))
+	require.NoError(t, err)
+	assert.Equal(t, 3, cfg.MinOccurrencesFor("noisy"))
+	assert.Equal(t, 1, cfg.MinOccurrencesFor("other"))
+
+	_, err = config.Load(writeConfig(t, "detect:\n  min_occurrences: 0\n"))
+	assert.Error(t, err)
 }

@@ -20,6 +20,11 @@ ingest:
 state:
   kind: postgres
 
+detect:
+  window: 5m
+  min_occurrences: 1
+  collect_for: 30s
+
 llm:
   kind: stub          # change to: anthropic (requires TAILFIX_ANTHROPIC_API_KEY)
 
