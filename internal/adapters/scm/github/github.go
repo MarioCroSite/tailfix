@@ -3,14 +3,22 @@ package github
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
+	"slices"
+	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"tailfix/internal/domain"
+	"tailfix/internal/ports"
 	"tailfix/internal/resilience"
 )
 
@@ -20,6 +28,7 @@ type Config struct {
 	Owner      string
 	Repo       string
 	BaseBranch string
+	BaseURL    string // empty = https://api.github.com
 }
 
 // PROpener opens draft PRs and fetches source files from a GitHub repository.
@@ -42,9 +51,13 @@ func New(cfg Config) (*PROpener, error) {
 	if cfg.BaseBranch == "" {
 		cfg.BaseBranch = "main"
 	}
+	baseURL := strings.TrimSuffix(cfg.BaseURL, "/")
+	if baseURL == "" {
+		baseURL = "https://api.github.com"
+	}
 	return &PROpener{
 		cfg:     cfg,
-		baseURL: "https://api.github.com",
+		baseURL: baseURL,
 		client:  &http.Client{Timeout: 30 * time.Second},
 	}, nil
 }
@@ -71,133 +84,184 @@ func (o *PROpener) WithResilience(cfg resilience.Config) *PROpener {
 }
 
 // OpenDraftPR wraps doOpenDraftPR with the configured resilience policies.
-func (o *PROpener) OpenDraftPR(ctx context.Context, patch domain.Patch) (string, error) {
+func (o *PROpener) OpenDraftPR(ctx context.Context, cs domain.ChangeSet) (string, error) {
 	if o.prExecutor != nil {
 		return o.prExecutor.Execute(ctx, func(ctx context.Context) (string, error) {
-			return o.doOpenDraftPR(ctx, patch)
+			return o.doOpenDraftPR(ctx, cs)
 		})
 	}
-	return o.doOpenDraftPR(ctx, patch)
+	return o.doOpenDraftPR(ctx, cs)
 }
 
-func (o *PROpener) doOpenDraftPR(ctx context.Context, patch domain.Patch) (string, error) {
-	baseSHA, err := o.getBranchSHA(ctx, o.cfg.BaseBranch)
-	if err != nil {
-		return "", fmt.Errorf("get base SHA: %w", err)
-	}
-
-	branch := fmt.Sprintf("tailfix/patch-%d", time.Now().UnixMilli())
-	if err := o.createBranch(ctx, branch, baseSHA); err != nil {
-		return "", fmt.Errorf("create branch: %w", err)
-	}
-
-	for path, content := range patch.Files {
-		if err := o.upsertFile(ctx, branch, path, content, patch.PRTitle); err != nil {
-			return "", fmt.Errorf("upsert %s: %w", path, err)
+// doOpenDraftPR commits all files as one commit via the Git Data API and opens
+// a draft PR. The branch name is derived from the incident and the content, so
+// a retried call reuses the branch and returns the PR it already opened.
+func (o *PROpener) doOpenDraftPR(ctx context.Context, cs domain.ChangeSet) (string, error) {
+	for p, content := range cs.Files {
+		// Content is sent inline as JSON, which would replace invalid bytes with U+FFFD.
+		if !utf8.ValidString(content) {
+			return "", fmt.Errorf("github: %s is not valid UTF-8", p)
 		}
 	}
+	branch := branchName(cs)
 
-	prURL, err := o.createPR(ctx, patch, branch)
-	if err != nil {
-		return "", fmt.Errorf("create PR: %w", err)
+	if prURL, err := o.findOpenPR(ctx, branch); err != nil || prURL != "" {
+		return prURL, err
 	}
-	return prURL, nil
-}
 
-func (o *PROpener) getBranchSHA(ctx context.Context, branch string) (string, error) {
-	url := fmt.Sprintf("%s/repos/%s/%s/git/refs/heads/%s", o.baseURL, o.cfg.Owner, o.cfg.Repo, branch)
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	o.setHeaders(req)
-	resp, err := o.client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("get ref returned %d", resp.StatusCode)
-	}
 	var ref struct {
 		Object struct {
 			SHA string `json:"sha"`
 		} `json:"object"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&ref); err != nil {
+	if _, err := o.doJSON(ctx, "get base ref", http.MethodGet, o.repoURL("git", "ref", "heads", o.cfg.BaseBranch), nil, &ref, http.StatusOK); err != nil {
 		return "", err
 	}
-	return ref.Object.SHA, nil
-}
+	baseSHA := ref.Object.SHA
 
-func (o *PROpener) createBranch(ctx context.Context, branch, sha string) error {
-	body, err := json.Marshal(map[string]string{"ref": "refs/heads/" + branch, "sha": sha})
-	if err != nil {
-		return fmt.Errorf("marshal create-branch request: %w", err)
+	var baseCommit struct {
+		Tree struct {
+			SHA string `json:"sha"`
+		} `json:"tree"`
 	}
-	url := fmt.Sprintf("%s/repos/%s/%s/git/refs", o.baseURL, o.cfg.Owner, o.cfg.Repo)
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-	o.setHeaders(req)
-	resp, err := o.client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusCreated {
-		return fmt.Errorf("create branch returned %d", resp.StatusCode)
-	}
-	return nil
-}
-
-func (o *PROpener) upsertFile(ctx context.Context, branch, path, content, commitMsg string) error {
-	body, err := json.Marshal(map[string]string{
-		"message": commitMsg,
-		"content": base64.StdEncoding.EncodeToString([]byte(content)),
-		"branch":  branch,
-	})
-	if err != nil {
-		return fmt.Errorf("marshal upsert-file request: %w", err)
-	}
-	url := fmt.Sprintf("%s/repos/%s/%s/contents/%s", o.baseURL, o.cfg.Owner, o.cfg.Repo, path)
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPut, url, bytes.NewReader(body))
-	o.setHeaders(req)
-	resp, err := o.client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("upsert file returned %d", resp.StatusCode)
-	}
-	return nil
-}
-
-func (o *PROpener) createPR(ctx context.Context, patch domain.Patch, branch string) (string, error) {
-	body, err := json.Marshal(map[string]any{
-		"title": patch.PRTitle,
-		"body":  patch.PRBody,
-		"head":  branch,
-		"base":  o.cfg.BaseBranch,
-		"draft": true,
-	})
-	if err != nil {
-		return "", fmt.Errorf("marshal create-pr request: %w", err)
-	}
-	url := fmt.Sprintf("%s/repos/%s/%s/pulls", o.baseURL, o.cfg.Owner, o.cfg.Repo)
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-	o.setHeaders(req)
-	resp, err := o.client.Do(req)
-	if err != nil {
+	if _, err := o.doJSON(ctx, "get base commit", http.MethodGet, o.repoURL("git", "commits", baseSHA), nil, &baseCommit, http.StatusOK); err != nil {
 		return "", err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusCreated {
-		return "", fmt.Errorf("create PR returned %d", resp.StatusCode)
+
+	paths := sortedPaths(cs.Files)
+	entries := make([]map[string]string, 0, len(paths))
+	for _, p := range paths {
+		entries = append(entries, map[string]string{"path": p, "mode": "100644", "type": "blob", "content": cs.Files[p]})
 	}
+	var tree struct {
+		SHA string `json:"sha"`
+	}
+	if _, err := o.doJSON(ctx, "create tree", http.MethodPost, o.repoURL("git", "trees"),
+		map[string]any{"base_tree": baseCommit.Tree.SHA, "tree": entries}, &tree, http.StatusCreated); err != nil {
+		return "", err
+	}
+
+	var commit struct {
+		SHA string `json:"sha"`
+	}
+	if _, err := o.doJSON(ctx, "create commit", http.MethodPost, o.repoURL("git", "commits"),
+		map[string]any{"message": cs.PRTitle, "tree": tree.SHA, "parents": []string{baseSHA}}, &commit, http.StatusCreated); err != nil {
+		return "", err
+	}
+
+	// 422 means the branch exists already — same name means same content, from an earlier attempt.
+	if _, err := o.doJSON(ctx, "create ref", http.MethodPost, o.repoURL("git", "refs"),
+		map[string]string{"ref": "refs/heads/" + branch, "sha": commit.SHA}, nil, http.StatusCreated, http.StatusUnprocessableEntity); err != nil {
+		return "", err
+	}
+
 	var pr struct {
 		HTMLURL string `json:"html_url"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&pr); err != nil {
+	status, err := o.doJSON(ctx, "create PR", http.MethodPost, o.repoURL("pulls"), map[string]any{
+		"title": cs.PRTitle,
+		"body":  cs.PRBody,
+		"head":  branch,
+		"base":  o.cfg.BaseBranch,
+		"draft": true,
+	}, &pr, http.StatusCreated, http.StatusUnprocessableEntity)
+	if err != nil {
 		return "", err
 	}
+	if status == http.StatusUnprocessableEntity {
+		prURL, findErr := o.findOpenPR(ctx, branch)
+		if findErr != nil {
+			return "", findErr
+		}
+		if prURL == "" {
+			return "", &resilience.HTTPError{Op: "github create PR", StatusCode: status}
+		}
+		return prURL, nil
+	}
 	return pr.HTMLURL, nil
+}
+
+// findOpenPR returns the URL of an open PR whose head is branch, or "".
+func (o *PROpener) findOpenPR(ctx context.Context, branch string) (string, error) {
+	q := url.Values{"head": {o.cfg.Owner + ":" + branch}, "state": {"open"}}
+	var prs []struct {
+		HTMLURL string `json:"html_url"`
+	}
+	if _, err := o.doJSON(ctx, "list PRs", http.MethodGet, o.repoURL("pulls")+"?"+q.Encode(), nil, &prs, http.StatusOK); err != nil {
+		return "", err
+	}
+	if len(prs) == 0 {
+		return "", nil
+	}
+	return prs[0].HTMLURL, nil
+}
+
+// doJSON sends body (if non-nil) as JSON, accepts any of okStatuses, and
+// decodes the response into out (if non-nil) for 2xx statuses.
+func (o *PROpener) doJSON(ctx context.Context, op, method, url string, body, out any, okStatuses ...int) (int, error) {
+	var reader io.Reader
+	if body != nil {
+		buf, err := json.Marshal(body)
+		if err != nil {
+			return 0, fmt.Errorf("github %s: marshal request: %w", op, err)
+		}
+		reader = bytes.NewReader(buf)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, url, reader)
+	if err != nil {
+		return 0, fmt.Errorf("github %s: build request: %w", op, err)
+	}
+	o.setHeaders(req)
+	resp, err := o.client.Do(req)
+	if err != nil {
+		return 0, fmt.Errorf("github %s: %w", op, err)
+	}
+	defer resp.Body.Close()
+	if !slices.Contains(okStatuses, resp.StatusCode) {
+		return resp.StatusCode, &resilience.HTTPError{Op: "github " + op, StatusCode: resp.StatusCode}
+	}
+	if out != nil && resp.StatusCode < 300 {
+		if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+			return resp.StatusCode, fmt.Errorf("github %s: decode response: %w", op, err)
+		}
+	}
+	return resp.StatusCode, nil
+}
+
+// repoURL builds /repos/{owner}/{repo}/{segments...}; each segment may itself
+// contain "/" (e.g. a file path or branch) and is escaped per path element.
+func (o *PROpener) repoURL(segments ...string) string {
+	parts := []string{o.baseURL, "repos", url.PathEscape(o.cfg.Owner), url.PathEscape(o.cfg.Repo)}
+	for _, seg := range segments {
+		parts = append(parts, escapePath(seg))
+	}
+	return strings.Join(parts, "/")
+}
+
+func escapePath(p string) string {
+	elems := strings.Split(p, "/")
+	for i, e := range elems {
+		elems[i] = url.PathEscape(e)
+	}
+	return strings.Join(elems, "/")
+}
+
+func sortedPaths(files map[string]string) []string {
+	paths := make([]string, 0, len(files))
+	for p := range files {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	return paths
+}
+
+// branchName is tailfix/<incident>-<first 8 hex of sha256 over sorted files>.
+func branchName(cs domain.ChangeSet) string {
+	h := sha256.New()
+	for _, p := range sortedPaths(cs.Files) {
+		h.Write([]byte(p + "\x00" + cs.Files[p] + "\x00"))
+	}
+	return fmt.Sprintf("tailfix/%s-%s", cs.IncidentID, hex.EncodeToString(h.Sum(nil))[:8])
 }
 
 func (o *PROpener) setHeaders(req *http.Request) {
@@ -218,23 +282,16 @@ func (o *PROpener) FetchFile(ctx context.Context, path string) (string, error) {
 }
 
 func (o *PROpener) doFetchFile(ctx context.Context, path string) (string, error) {
-	url := fmt.Sprintf("%s/repos/%s/%s/contents/%s?ref=%s",
-		o.baseURL, o.cfg.Owner, o.cfg.Repo, path, o.cfg.BaseBranch)
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	o.setHeaders(req)
-	resp, err := o.client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("fetch file returned %d", resp.StatusCode)
-	}
+	u := o.repoURL("contents", path) + "?" + url.Values{"ref": {o.cfg.BaseBranch}}.Encode()
 	var file struct {
 		Content  string `json:"content"`
 		Encoding string `json:"encoding"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&file); err != nil {
+	status, err := o.doJSON(ctx, "fetch file", http.MethodGet, u, nil, &file, http.StatusOK)
+	if status == http.StatusNotFound {
+		return "", fmt.Errorf("%w: %s", ports.ErrFileNotFound, path)
+	}
+	if err != nil {
 		return "", err
 	}
 	if file.Encoding != "base64" {

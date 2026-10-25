@@ -19,6 +19,6 @@ func (s *Stub) Complete(_ context.Context, req ports.LLMRequest) (ports.LLMRespo
 	case strings.Contains(sys, "analysis"):
 		return ports.LLMResponse{Content: `{"root_cause":"Stub: missing null check","affected_files":["src/UserService.java"],"plan":"Add null check and fallback handler in getUserById()"}`}, nil
 	default:
-		return ports.LLMResponse{Content: `{"files":{"src/UserService.java":"// stub patch: added null check\npublic User getUserById(String id) {\n  if (id == null) return null;\n  return repo.findById(id);\n}"},"pr_title":"fix: add null check in UserService","pr_body":"Stub-generated patch. Review before merging."}`}, nil
+		return ports.LLMResponse{Content: `{"edits":[{"path":"src/UserService.java","old_text":"return repo.findById(id);","new_text":"if (id == null) return null;\n  return repo.findById(id);"}],"pr_title":"fix: add null check in UserService","pr_body":"Stub-generated patch. Review before merging."}`}, nil
 	}
 }

@@ -3,14 +3,20 @@ package ports
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 )
+
+// ErrOutputTruncated is returned when the model stopped because it hit the
+// max_tokens limit. A truncated response must never be treated as valid output.
+var ErrOutputTruncated = errors.New("llm output truncated (max_tokens)")
 
 type LLMRequest struct {
 	System     string
 	User       string
 	Schema     map[string]any
 	SchemaName string
+	MaxTokens  int // 0 = provider default
 }
 
 type LLMResponse struct {

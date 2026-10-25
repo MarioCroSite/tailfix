@@ -49,5 +49,6 @@ func TestStubRemediation(t *testing.T) {
 	var p domain.Patch
 	require.NoError(t, json.Unmarshal([]byte(resp.Content), &p))
 	assert.NotEmpty(t, p.PRTitle)
-	assert.NotEmpty(t, p.Files)
+	require.NotEmpty(t, p.Edits)
+	assert.NotEmpty(t, p.Edits[0].OldText)
 }

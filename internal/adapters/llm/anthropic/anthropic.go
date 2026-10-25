@@ -13,10 +13,21 @@ import (
 )
 
 const (
-	defaultModel     = "claude-sonnet-4-6"
+	defaultModel     = "claude-opus-5-5"
+	defaultBaseURL   = "https://api.anthropic.com"
+	defaultTimeout   = 2 * time.Minute
+	defaultMaxTokens = 1024
 	anthropicVersion = "2023-06-01"
-	maxTokens        = 1024
+	stopMaxTokens    = "max_tokens"
 )
+
+// Config holds Anthropic connection settings. Empty fields fall back to defaults.
+type Config struct {
+	APIKey  string
+	Model   string
+	BaseURL string
+	Timeout time.Duration
+}
 
 type Provider struct {
 	apiKey   string
@@ -26,32 +37,25 @@ type Provider struct {
 	executor *resilience.Executor[ports.LLMResponse]
 }
 
-func New(apiKey, model string) (*Provider, error) {
-	if apiKey == "" {
+func New(cfg Config) (*Provider, error) {
+	if cfg.APIKey == "" {
 		return nil, fmt.Errorf("TAILFIX_ANTHROPIC_API_KEY is required")
 	}
-	if model == "" {
-		model = defaultModel
+	if cfg.Model == "" {
+		cfg.Model = defaultModel
+	}
+	if cfg.BaseURL == "" {
+		cfg.BaseURL = defaultBaseURL
+	}
+	if cfg.Timeout <= 0 {
+		cfg.Timeout = defaultTimeout
 	}
 	return &Provider{
-		apiKey:  apiKey,
-		model:   model,
-		baseURL: "https://api.anthropic.com",
-		client:  &http.Client{Timeout: 60 * time.Second},
+		apiKey:  cfg.APIKey,
+		model:   cfg.Model,
+		baseURL: cfg.BaseURL,
+		client:  &http.Client{Timeout: cfg.Timeout},
 	}, nil
-}
-
-// NewWithBaseURL creates a Provider pointing at a custom base URL (for tests).
-func NewWithBaseURL(apiKey, model, baseURL string) *Provider {
-	if model == "" {
-		model = defaultModel
-	}
-	return &Provider{
-		apiKey:  apiKey,
-		model:   model,
-		baseURL: baseURL,
-		client:  &http.Client{Timeout: 60 * time.Second},
-	}
 }
 
 // WithResilience configures the resilience stack for this provider.
@@ -94,7 +98,8 @@ type plainRequest struct {
 }
 
 type plainResponse struct {
-	Content []struct {
+	StopReason string `json:"stop_reason"`
+	Content    []struct {
 		Type string `json:"type"`
 		Text string `json:"text"`
 	} `json:"content"`
@@ -121,7 +126,8 @@ type structuredRequest struct {
 }
 
 type structuredResponse struct {
-	Content []json.RawMessage `json:"content"`
+	StopReason string            `json:"stop_reason"`
+	Content    []json.RawMessage `json:"content"`
 }
 
 type toolUseBlock struct {
@@ -151,7 +157,7 @@ func (p *Provider) do(ctx context.Context, body any) (*http.Response, error) {
 	}
 	if resp.StatusCode != http.StatusOK {
 		resp.Body.Close()
-		return nil, fmt.Errorf("anthropic returned %d", resp.StatusCode)
+		return nil, &resilience.HTTPError{Op: "anthropic", StatusCode: resp.StatusCode}
 	}
 	return resp, nil
 }
@@ -159,7 +165,7 @@ func (p *Provider) do(ctx context.Context, body any) (*http.Response, error) {
 func (p *Provider) doCompletePlain(ctx context.Context, req ports.LLMRequest) (ports.LLMResponse, error) {
 	resp, err := p.do(ctx, plainRequest{
 		Model:     p.model,
-		MaxTokens: maxTokens,
+		MaxTokens: maxTokens(req),
 		System:    req.System,
 		Messages:  []message{{Role: "user", Content: req.User}},
 	})
@@ -171,6 +177,9 @@ func (p *Provider) doCompletePlain(ctx context.Context, req ports.LLMRequest) (p
 	var mr plainResponse
 	if err := json.NewDecoder(resp.Body).Decode(&mr); err != nil {
 		return ports.LLMResponse{}, fmt.Errorf("decode response: %w", err)
+	}
+	if mr.StopReason == stopMaxTokens {
+		return ports.LLMResponse{}, ports.ErrOutputTruncated
 	}
 	if len(mr.Content) == 0 {
 		return ports.LLMResponse{}, fmt.Errorf("empty response from anthropic")
@@ -184,11 +193,11 @@ func (p *Provider) doCompleteStructured(ctx context.Context, req ports.LLMReques
 		name = "output"
 	}
 	resp, err := p.do(ctx, structuredRequest{
-		Model:     p.model,
-		MaxTokens: maxTokens,
-		System:    req.System,
-		Messages:  []message{{Role: "user", Content: req.User}},
-		Tools:     []toolDef{{Name: name, Description: "Structured output", InputSchema: req.Schema}},
+		Model:      p.model,
+		MaxTokens:  maxTokens(req),
+		System:     req.System,
+		Messages:   []message{{Role: "user", Content: req.User}},
+		Tools:      []toolDef{{Name: name, Description: "Structured output", InputSchema: req.Schema}},
 		ToolChoice: &toolChoice{Type: "tool", Name: name},
 	})
 	if err != nil {
@@ -199,6 +208,9 @@ func (p *Provider) doCompleteStructured(ctx context.Context, req ports.LLMReques
 	var mr structuredResponse
 	if err := json.NewDecoder(resp.Body).Decode(&mr); err != nil {
 		return ports.LLMResponse{}, fmt.Errorf("decode response: %w", err)
+	}
+	if mr.StopReason == stopMaxTokens {
+		return ports.LLMResponse{}, ports.ErrOutputTruncated
 	}
 	for _, raw := range mr.Content {
 		var block toolUseBlock
@@ -214,4 +226,11 @@ func (p *Provider) doCompleteStructured(ctx context.Context, req ports.LLMReques
 		}
 	}
 	return ports.LLMResponse{}, fmt.Errorf("no tool_use block in anthropic response")
+}
+
+func maxTokens(req ports.LLMRequest) int {
+	if req.MaxTokens > 0 {
+		return req.MaxTokens
+	}
+	return defaultMaxTokens
 }

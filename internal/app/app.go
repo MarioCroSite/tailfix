@@ -6,7 +6,6 @@ import (
 	"os"
 	"strings"
 	"sync"
-	"time"
 
 	lokiAdapter "tailfix/internal/adapters/ingest/loki"
 	anthropicAdapter "tailfix/internal/adapters/llm/anthropic"
@@ -18,7 +17,6 @@ import (
 	"tailfix/internal/ports"
 	"tailfix/internal/sanitizer"
 	"tailfix/internal/stacktrace"
-	"tailfix/internal/validator"
 	detect "tailfix/internal/usecases/detect"
 	pipeline "tailfix/internal/usecases/pipeline"
 )
@@ -37,7 +35,7 @@ func (n *nopSource) Events(ctx context.Context) (<-chan domain.LogEvent, error) 
 
 type nopTarget struct{}
 
-func (n *nopTarget) OpenDraftPR(_ context.Context, _ domain.Patch) (string, error) {
+func (n *nopTarget) OpenDraftPR(_ context.Context, _ domain.ChangeSet) (string, error) {
 	return "local://stub-pr", nil
 }
 
@@ -59,11 +57,19 @@ func Run(ctx context.Context, cfgPath string) error {
 	var provider ports.LLMProvider
 	switch cfg.LLM.Kind {
 	case "anthropic":
-		p, anthropicErr := anthropicAdapter.New(os.Getenv("TAILFIX_ANTHROPIC_API_KEY"), cfg.LLM.Model)
+		p, anthropicErr := anthropicAdapter.New(anthropicAdapter.Config{
+			APIKey:  os.Getenv("TAILFIX_ANTHROPIC_API_KEY"),
+			Model:   cfg.LLM.Model,
+			BaseURL: cfg.LLM.BaseURL,
+			Timeout: cfg.LLM.Timeout,
+		})
 		if anthropicErr != nil {
 			return fmt.Errorf("anthropic provider: %w", anthropicErr)
 		}
-		p.WithResilience(cfg.Resilience)
+		// LLM calls (especially remediation) outlast the generic per-attempt timeout.
+		llmResilience := cfg.Resilience
+		llmResilience.Timeout.Timeout = cfg.LLM.Timeout
+		p.WithResilience(llmResilience)
 		provider = p
 	case "stub", "":
 		provider = stub.New()
@@ -80,6 +86,7 @@ func Run(ctx context.Context, cfgPath string) error {
 			Owner:      cfg.SCM.Owner,
 			Repo:       cfg.SCM.Repo,
 			BaseBranch: cfg.SCM.BaseBranch,
+			BaseURL:    cfg.SCM.BaseURL,
 		})
 		if ghErr != nil {
 			return fmt.Errorf("github adapter: %w", ghErr)
@@ -109,6 +116,7 @@ func Run(ctx context.Context, cfgPath string) error {
 			Owner:      owner,
 			Repo:       repo,
 			BaseBranch: baseBranch,
+			BaseURL:    cfg.SCM.BaseURL,
 		})
 		if ghErr != nil {
 			return fmt.Errorf("github adapter for service %q: %w", t.Service, ghErr)
@@ -124,11 +132,10 @@ func Run(ctx context.Context, cfgPath string) error {
 		CriticalBurstThreshold: cfg.Detect.CriticalBurstThreshold,
 	}
 
-	// Build the validator and pipeline options once — not per incident.
-	goValidator := validator.NewGo()
+	// Shared pipeline options, built once — the per-route fetcher is added per incident.
 	pipeOpts := []pipeline.Option{
-		pipeline.WithValidator(goValidator),
 		pipeline.WithLogger(logger),
+		pipeline.WithRemediationAttempts(cfg.Pipeline.RemediationAttempts),
 	}
 
 	// sem caps concurrent LLM+SCM pipelines; wg tracks in-flight goroutines for
@@ -181,10 +188,11 @@ func Run(ctx context.Context, cfgPath string) error {
 						defer func() { <-sem }()
 						// Decouple the pipeline context from the shutdown signal so an
 						// in-flight LLM+GitHub run can complete gracefully after SIGTERM.
-						// The 5-minute ceiling prevents an indefinite hang during drain.
-						pipeCtx, pipeCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
+						// pipeline.timeout bounds the run so drain cannot hang indefinitely.
+						pipeCtx, pipeCancel := context.WithTimeout(context.WithoutCancel(ctx), cfg.Pipeline.Timeout)
 						defer pipeCancel()
-						pipe := pipeline.New(provider, routeCopy.target, status, pipeOpts...)
+						opts := append([]pipeline.Option{pipeline.WithFileFetcher(routeCopy.fetcher)}, pipeOpts...)
+						pipe := pipeline.New(provider, routeCopy.target, status, opts...)
 						if runErr := pipe.Run(pipeCtx, incCopy); runErr != nil {
 							logger.Error("pipeline error", "err", runErr)
 						}

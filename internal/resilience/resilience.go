@@ -128,7 +128,9 @@ func newRetry[T any](c RetryConfig) failsafe.Policy[T] {
 	if !c.Enabled {
 		return nil
 	}
-	b := retrypolicy.NewBuilder[T]().WithMaxRetries(c.MaxRetries)
+	b := retrypolicy.NewBuilder[T]().
+		WithMaxRetries(c.MaxRetries).
+		HandleIf(func(_ T, err error) bool { return IsRetryable(err) })
 	if c.InitialDelay > 0 && c.MaxDelay >= c.InitialDelay {
 		factor := c.BackoffFactor
 		if factor <= 1 {
@@ -148,7 +150,9 @@ func newCircuitBreaker[T any](c CircuitBreakerConfig) failsafe.Policy[T] {
 	if !c.Enabled {
 		return nil
 	}
-	b := circuitbreaker.NewBuilder[T]()
+	// Only transient failures count; a 404 or 400 says nothing about upstream health.
+	b := circuitbreaker.NewBuilder[T]().
+		HandleIf(func(_ T, err error) bool { return IsRetryable(err) })
 	if c.FailureThreshold > 0 {
 		b.WithFailureThreshold(c.FailureThreshold)
 	}

@@ -32,9 +32,25 @@ func TestRemediationRequestIncludesSourceWhenPresent(t *testing.T) {
 		},
 	}
 	analysis := domain.Analysis{RootCause: "null ptr", Plan: "add null check", AffectedFiles: []string{"UserService.java"}}
-	req := remediationRequest(inc, analysis)
+	req := remediationRequest(inc, analysis, inc.SourceFiles, nil)
 	assert.Contains(t, req.User, "src/main/java/com/example/UserService.java")
 	assert.Contains(t, req.User, "public class UserService {}")
+	assert.NotContains(t, req.User, "previous patch was rejected")
+}
+
+func TestRemediationRequestStatesRules(t *testing.T) {
+	req := remediationRequest(domain.Incident{Service: "svc"}, domain.Analysis{}, nil, nil)
+	prompt := req.System + "\n" + req.User
+	assert.Contains(t, prompt, "old_text")
+	assert.Contains(t, prompt, "exactly")
+	assert.Contains(t, prompt, "dependencies")
+	assert.Contains(t, prompt, "empty edits list")
+}
+
+func TestRemediationRequestIncludesDiagnostics(t *testing.T) {
+	req := remediationRequest(domain.Incident{Service: "svc"}, domain.Analysis{}, nil,
+		[]string{"src/A.java: old_text not found", "patch changes nothing"})
+	assert.Contains(t, req.User, "Your previous patch was rejected:\n- src/A.java: old_text not found\n- patch changes nothing")
 }
 
 func TestAnalysisRequestNoSourceWhenEmpty(t *testing.T) {

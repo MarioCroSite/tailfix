@@ -24,6 +24,3 @@ targets:
   - service: spring-demo
     repo_url: https://github.com/MarioCroSite/spring-demo.git
     base_branch: main
-
-output:
-  dir: ./testout

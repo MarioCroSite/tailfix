@@ -16,7 +16,7 @@ type Config struct {
 	LLM        LLMConfig         `yaml:"llm"`
 	SCM        SCMConfig         `yaml:"scm"`
 	Targets    []TargetConfig    `yaml:"targets"`
-	Output     OutputConfig      `yaml:"output"`
+	Pipeline   PipelineConfig    `yaml:"pipeline"`
 	Resilience resilience.Config `yaml:"resilience"`
 }
 
@@ -35,8 +35,10 @@ type DetectConfig struct {
 }
 
 type LLMConfig struct {
-	Kind  string `yaml:"kind"`
-	Model string `yaml:"model"`
+	Kind    string        `yaml:"kind"`
+	Model   string        `yaml:"model"`
+	BaseURL string        `yaml:"base_url"` // empty = provider default
+	Timeout time.Duration `yaml:"timeout"`  // per LLM call, including the resilience per-attempt timeout
 }
 
 type SCMConfig struct {
@@ -44,6 +46,7 @@ type SCMConfig struct {
 	Owner      string `yaml:"owner"`
 	Repo       string `yaml:"repo"`
 	BaseBranch string `yaml:"base_branch"`
+	BaseURL    string `yaml:"base_url"` // empty = https://api.github.com; set for GitHub Enterprise
 }
 
 type TargetConfig struct {
@@ -54,8 +57,10 @@ type TargetConfig struct {
 	LokiQuery  string `yaml:"loki_query"`
 }
 
-type OutputConfig struct {
-	Dir string `yaml:"dir"`
+// PipelineConfig bounds a single incident run.
+type PipelineConfig struct {
+	Timeout             time.Duration `yaml:"timeout"`
+	RemediationAttempts int           `yaml:"remediation_attempts"`
 }
 
 // Load reads a YAML config file, applies defaults, and validates the result.
@@ -89,6 +94,12 @@ func (c *Config) Validate() error {
 	if c.Detect.ErrorRateThreshold < 0 || c.Detect.ErrorRateThreshold > 1 {
 		return fmt.Errorf("detect.error_rate_threshold must be between 0 and 1, got %g", c.Detect.ErrorRateThreshold)
 	}
+	if c.SCM.Kind == "github" && (c.SCM.Owner == "" || c.SCM.Repo == "") {
+		return fmt.Errorf("scm.owner and scm.repo are required when scm.kind is %q", c.SCM.Kind)
+	}
+	if c.Pipeline.RemediationAttempts < 1 {
+		return fmt.Errorf("pipeline.remediation_attempts must be at least 1, got %d", c.Pipeline.RemediationAttempts)
+	}
 	return nil
 }
 
@@ -103,9 +114,14 @@ func defaults() Config {
 		Ingest: IngestConfig{
 			PollInterval: 5 * time.Second,
 		},
-		Output: OutputConfig{
-			Dir: "./out",
+		LLM: LLMConfig{
+			Timeout: 2 * time.Minute,
 		},
+		Pipeline: PipelineConfig{
+			Timeout:             10 * time.Minute,
+			RemediationAttempts: 2,
+		},
+		Resilience: resilience.DefaultConfig(),
 	}
 }
 

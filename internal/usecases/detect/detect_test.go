@@ -1,8 +1,10 @@
 package detect_test
 
 import (
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -162,4 +164,39 @@ func TestExtractPatternAllEmptyMessages(t *testing.T) {
 	inc, fired := d.Add(domain.LogEvent{Timestamp: now.Add(time.Second), Level: "error", Service: "svc", Message: "  \n  "})
 	require.True(t, fired)
 	assert.Equal(t, "unknown error pattern", inc.Pattern)
+}
+
+func fireTwo(t *testing.T, first, second domain.LogEvent) domain.Incident {
+	t.Helper()
+	d := detect.New(detect.Config{MinEvents: 2, Window: time.Minute, ErrorRateThreshold: 0.5})
+	now := time.Now()
+	first.Timestamp, second.Timestamp = now, now.Add(time.Second)
+	d.Add(first)
+	inc, fired := d.Add(second)
+	require.True(t, fired)
+	return inc
+}
+
+func TestPatternCapsMultilineFirstLine(t *testing.T) {
+	msg := strings.Repeat("x", 300) + "\n\tat com.example.A.f(A.java:1)"
+	inc := fireTwo(t,
+		domain.LogEvent{Level: "error", Service: "svc", Message: msg},
+		domain.LogEvent{Level: "error", Service: "svc", Message: msg})
+	assert.Equal(t, 120, len(inc.Pattern))
+}
+
+func TestPatternPrefersErrorLevel(t *testing.T) {
+	inc := fireTwo(t,
+		domain.LogEvent{Level: "error", Service: "svc", Message: "NullPointerException at A"},
+		domain.LogEvent{Level: "info", Service: "svc", Message: "request ok"})
+	assert.Equal(t, "NullPointerException at A", inc.Pattern)
+}
+
+func TestPatternRuneSafe(t *testing.T) {
+	msg := strings.Repeat("č", 130)
+	inc := fireTwo(t,
+		domain.LogEvent{Level: "error", Service: "svc", Message: msg},
+		domain.LogEvent{Level: "error", Service: "svc", Message: msg})
+	assert.True(t, utf8.ValidString(inc.Pattern))
+	assert.Equal(t, 120, utf8.RuneCountInString(inc.Pattern))
 }

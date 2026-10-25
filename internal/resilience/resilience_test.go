@@ -30,7 +30,7 @@ func TestExecutorRetries(t *testing.T) {
 	})
 	_, err := ex.Execute(context.Background(), func(_ context.Context) (string, error) {
 		calls++
-		return "", errors.New("transient")
+		return "", &resilience.HTTPError{Op: "x", StatusCode: 503}
 	})
 	require.Error(t, err)
 	assert.Equal(t, 3, calls) // 1 initial + 2 retries
@@ -65,7 +65,7 @@ func TestExecutorCircuitBreakerOpens(t *testing.T) {
 	})
 	for i := 0; i < 3; i++ {
 		executor.Execute(context.Background(), func(_ context.Context) (string, error) { //nolint:errcheck
-			return "", errors.New("fail")
+			return "", &resilience.HTTPError{Op: "x", StatusCode: 503}
 		})
 	}
 	_, err := executor.Execute(context.Background(), func(_ context.Context) (string, error) {
@@ -92,4 +92,50 @@ func TestExecutorRateLimiterBlocks(t *testing.T) {
 		return "ok", nil
 	})
 	require.Error(t, err)
+}
+
+func TestRetrySkipsNonRetryable(t *testing.T) {
+	calls := 0
+	ex := resilience.NewExecutor[string](resilience.Config{
+		Retry: resilience.RetryConfig{Enabled: true, MaxRetries: 3, InitialDelay: time.Millisecond},
+	})
+	_, err := ex.Execute(context.Background(), func(_ context.Context) (string, error) {
+		calls++
+		return "", &resilience.HTTPError{Op: "x", StatusCode: 400}
+	})
+	require.Error(t, err)
+	assert.Equal(t, 1, calls)
+}
+
+func TestRetryRetriesRetryable(t *testing.T) {
+	calls := 0
+	ex := resilience.NewExecutor[string](resilience.Config{
+		Retry: resilience.RetryConfig{Enabled: true, MaxRetries: 3, InitialDelay: time.Millisecond},
+	})
+	result, err := ex.Execute(context.Background(), func(_ context.Context) (string, error) {
+		calls++
+		if calls < 3 {
+			return "", &resilience.HTTPError{Op: "x", StatusCode: 503}
+		}
+		return "ok", nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "ok", result)
+	assert.Equal(t, 3, calls)
+}
+
+func TestCircuitBreakerIgnoresNonRetryable(t *testing.T) {
+	executor := resilience.NewExecutor[string](resilience.Config{
+		CircuitBreaker: resilience.CircuitBreakerConfig{Enabled: true, FailureThreshold: 3, SuccessThreshold: 1, Delay: time.Minute},
+	})
+	for i := 0; i < 5; i++ {
+		executor.Execute(context.Background(), func(_ context.Context) (string, error) { //nolint:errcheck
+			return "", errors.New("file not found")
+		})
+	}
+	result, err := executor.Execute(context.Background(), func(_ context.Context) (string, error) {
+		return "ran", nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "ran", result)
 }

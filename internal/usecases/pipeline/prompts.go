@@ -29,31 +29,43 @@ func analysisRequest(inc domain.Incident, triage domain.TriageResult) ports.LLMR
 			triage.Summary,
 			inc.Service,
 			inc.Pattern,
-			sourceContext(inc),
+			sourceContext(inc.SourceFiles),
 		),
 	}
 }
 
-func remediationRequest(inc domain.Incident, analysis domain.Analysis) ports.LLMRequest {
-	return ports.LLMRequest{
-		System: "You are an SRE remediation agent. Generate a minimal code patch that fixes the root cause.",
-		User: fmt.Sprintf("Root cause: %s\nPlan: %s\nAffected files: %s\nService: %s%s",
-			analysis.RootCause,
-			analysis.Plan,
-			strings.Join(analysis.AffectedFiles, ", "),
-			inc.Service,
-			sourceContext(inc),
-		),
+const remediationSystem = `You are an SRE remediation agent. Generate a minimal code patch that fixes the root cause.
+
+Return search/replace edits:
+- Each edit names a file from the source files below, an old_text and a new_text.
+- old_text must be copied exactly from the file, including whitespace, and must match exactly one location.
+- Edit only the files listed below; never create new files.
+- Never add dependencies or change build, CI, dependency or configuration files.
+- If the fix requires such a change, or cannot be made in the listed files, return an empty edits list.`
+
+// remediationRequest builds the remediation prompt over the editable files.
+// prevDiagnostics carries the reasons the previous attempt was rejected.
+func remediationRequest(inc domain.Incident, analysis domain.Analysis, files []domain.SourceFile, prevDiagnostics []string) ports.LLMRequest {
+	user := fmt.Sprintf("Root cause: %s\nPlan: %s\nAffected files: %s\nService: %s%s",
+		analysis.RootCause,
+		analysis.Plan,
+		strings.Join(analysis.AffectedFiles, ", "),
+		inc.Service,
+		sourceContext(files),
+	)
+	if len(prevDiagnostics) > 0 {
+		user += "\n\nYour previous patch was rejected:\n- " + strings.Join(prevDiagnostics, "\n- ")
 	}
+	return ports.LLMRequest{System: remediationSystem, User: user}
 }
 
-func sourceContext(inc domain.Incident) string {
-	if len(inc.SourceFiles) == 0 {
+func sourceContext(files []domain.SourceFile) string {
+	if len(files) == 0 {
 		return ""
 	}
 	var sb strings.Builder
 	sb.WriteString("\n\nSource files:\n")
-	for _, f := range inc.SourceFiles {
+	for _, f := range files {
 		fmt.Fprintf(&sb, "\n### %s\n```\n%s\n```\n", f.Path, f.Content)
 	}
 	return sb.String()

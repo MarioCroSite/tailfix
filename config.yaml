@@ -13,5 +13,6 @@ llm:
 scm:
   kind: nop
 
-output:
-  dir: ./out
+# pipeline:
+#   timeout: 10m
+#   remediation_attempts: 2

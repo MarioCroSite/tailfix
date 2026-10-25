@@ -2,14 +2,26 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
-	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	"tailfix/internal/domain"
 	"tailfix/internal/obs"
+	"tailfix/internal/patch"
 	"tailfix/internal/ports"
+)
+
+// Output budgets per stage. Remediation returns edits, not whole files, so
+// 8192 tokens covers a typical fix of a few edits across 1–3 files.
+const (
+	triageMaxTokens      = 1024
+	analysisMaxTokens    = 2048
+	remediationMaxTokens = 8192
+
+	defaultRemediationAttempts = 2
 )
 
 // Schemas are static — computed once at package init so the hot path pays no cost.
@@ -28,17 +40,28 @@ func mustSchema[T any](name string) map[string]any {
 }
 
 type Pipeline struct {
-	llm       ports.LLMProvider
-	target    ports.PRTarget
-	status    ports.StatusReporter
-	validator ports.CodeValidator // nil = skip validation
-	log       *slog.Logger
+	llm      ports.LLMProvider
+	target   ports.PRTarget
+	status   ports.StatusReporter
+	fetcher  ports.FileFetcher // nil = only incident source files are editable
+	attempts int
+	log      *slog.Logger
 }
 
 type Option func(*Pipeline)
 
-func WithValidator(v ports.CodeValidator) Option {
-	return func(p *Pipeline) { p.validator = v }
+// WithFileFetcher lets the pipeline fetch affected files named by the analysis.
+func WithFileFetcher(f ports.FileFetcher) Option {
+	return func(p *Pipeline) { p.fetcher = f }
+}
+
+// WithRemediationAttempts sets how many remediation calls a run may make.
+func WithRemediationAttempts(n int) Option {
+	return func(p *Pipeline) {
+		if n > 0 {
+			p.attempts = n
+		}
+	}
 }
 
 func WithLogger(log *slog.Logger) Option {
@@ -47,10 +70,11 @@ func WithLogger(log *slog.Logger) Option {
 
 func New(provider ports.LLMProvider, target ports.PRTarget, status ports.StatusReporter, opts ...Option) *Pipeline {
 	p := &Pipeline{
-		llm:    provider,
-		target: target,
-		status: status,
-		log:    slog.Default(),
+		llm:      provider,
+		target:   target,
+		status:   status,
+		attempts: defaultRemediationAttempts,
+		log:      slog.Default(),
 	}
 	for _, opt := range opts {
 		opt(p)
@@ -82,26 +106,21 @@ func (p *Pipeline) Run(ctx context.Context, inc domain.Incident) error {
 	p.status.Planned(analysis.Plan)
 	log.Info("pipeline analysis complete", "plan", analysis.Plan)
 
+	files := p.editableFiles(ctx, inc, analysis)
+	if len(files) == 0 {
+		reason := "no editable source files: " + analysis.RootCause + " — " + analysis.Plan
+		p.status.Skipped(inc.ID, reason)
+		log.Info("pipeline skipped", "reason", reason)
+		return nil
+	}
+
 	p.status.Fixing()
-	patch, err := p.remediate(ctx, inc, analysis)
-	if err != nil {
-		return fmt.Errorf("remediation: %w", err)
+	cs, done, err := p.remediate(ctx, inc, analysis, files)
+	if err != nil || done {
+		return err
 	}
 
-	if p.validator != nil {
-		for filePath, content := range patch.Files {
-			ext := strings.TrimPrefix(filepath.Ext(filePath), ".")
-			vr, vErr := p.validator.Validate(ctx, content, ext)
-			if vErr != nil {
-				return fmt.Errorf("validate %s: %w", filePath, vErr)
-			}
-			if !vr.OK {
-				return fmt.Errorf("patch %s rejected: %s", filePath, strings.Join(vr.Diagnostics, "; "))
-			}
-		}
-	}
-
-	prURL, err := p.target.OpenDraftPR(ctx, patch)
+	prURL, err := p.target.OpenDraftPR(ctx, cs)
 	if err != nil {
 		return fmt.Errorf("open PR: %w", err)
 	}
@@ -111,6 +130,104 @@ func (p *Pipeline) Run(ctx context.Context, inc domain.Incident) error {
 	return nil
 }
 
+// editableFiles returns the files the patch may modify: incident source files
+// plus affected files from the analysis, restricted to editable source paths.
+func (p *Pipeline) editableFiles(ctx context.Context, inc domain.Incident, analysis domain.Analysis) []domain.SourceFile {
+	var files []domain.SourceFile
+	seen := map[string]bool{}
+	for _, f := range inc.SourceFiles {
+		f.Path = patch.NormalizePath(f.Path)
+		if seen[f.Path] || patch.CheckPath(f.Path) != nil || !utf8.ValidString(f.Content) {
+			continue
+		}
+		seen[f.Path] = true
+		files = append(files, f)
+	}
+	if p.fetcher == nil {
+		return files
+	}
+	for _, raw := range analysis.AffectedFiles {
+		path := patch.NormalizePath(raw)
+		if seen[path] || patch.CheckPath(path) != nil {
+			continue
+		}
+		seen[path] = true
+		content, err := p.fetcher.FetchFile(ctx, path)
+		if err != nil {
+			if !errors.Is(err, ports.ErrFileNotFound) {
+				obs.LoggerFrom(ctx, p.log).Warn("fetch affected file", "path", path, "err", err)
+			}
+			continue
+		}
+		// Non-UTF-8 files (e.g. Latin-1 sources) would be corrupted by JSON encoding.
+		if !utf8.ValidString(content) {
+			continue
+		}
+		files = append(files, domain.SourceFile{Path: path, Content: content})
+	}
+	return files
+}
+
+// remediate asks the LLM for edits and validates them, feeding diagnostics
+// back for up to p.attempts calls. done=true means the run ended without a PR
+// and without an error (the model found no source fix).
+func (p *Pipeline) remediate(ctx context.Context, inc domain.Incident, analysis domain.Analysis, files []domain.SourceFile) (domain.ChangeSet, bool, error) {
+	log := obs.LoggerFrom(ctx, p.log)
+	originals := make(map[string]string, len(files))
+	for _, f := range files {
+		originals[f.Path] = f.Content
+	}
+
+	var diags []string
+	for attempt := 1; attempt <= p.attempts; attempt++ {
+		req := remediationRequest(inc, analysis, files, diags)
+		resp, err := p.llm.Complete(ctx, ports.LLMRequest{
+			System:     req.System,
+			User:       req.User,
+			Schema:     patchSchema,
+			SchemaName: "Patch",
+			MaxTokens:  remediationMaxTokens,
+		})
+		if errors.Is(err, ports.ErrOutputTruncated) {
+			diags = []string{"response was truncated: return fewer, smaller edits"}
+			log.Warn("remediation attempt rejected", "attempt", attempt, "diagnostics", diags)
+			continue
+		}
+		if err != nil {
+			return domain.ChangeSet{}, false, fmt.Errorf("remediation: %w", err)
+		}
+
+		var pt domain.Patch
+		if err := resp.Decode(&pt); err != nil {
+			diags = []string{"response was not valid JSON for the Patch schema: " + err.Error()}
+			log.Warn("remediation attempt rejected", "attempt", attempt, "diagnostics", diags)
+			continue
+		}
+		if len(pt.Edits) == 0 {
+			reason := "no source fix: " + analysis.RootCause + " — " + analysis.Plan
+			p.status.Skipped(inc.ID, reason)
+			log.Info("pipeline skipped", "reason", reason)
+			return domain.ChangeSet{}, true, nil
+		}
+
+		changed, vDiags := patch.Validate(originals, pt.Edits)
+		if len(vDiags) > 0 {
+			diags = vDiags
+			log.Warn("remediation attempt rejected", "attempt", attempt, "diagnostics", diags)
+			continue
+		}
+		title := strings.TrimSpace(pt.PRTitle)
+		if title == "" {
+			title = "fix: tailfix remediation for " + inc.ID
+		}
+		return domain.ChangeSet{IncidentID: inc.ID, Files: changed, PRTitle: title, PRBody: pt.PRBody}, false, nil
+	}
+
+	summary := strings.Join(diags, "; ")
+	p.status.Skipped(inc.ID, "remediation failed: "+summary)
+	return domain.ChangeSet{}, false, fmt.Errorf("remediation failed after %d attempts: %s", p.attempts, summary)
+}
+
 func (p *Pipeline) triage(ctx context.Context, inc domain.Incident) (domain.TriageResult, error) {
 	req := triageRequest(inc)
 	resp, err := p.llm.Complete(ctx, ports.LLMRequest{
@@ -118,6 +235,7 @@ func (p *Pipeline) triage(ctx context.Context, inc domain.Incident) (domain.Tria
 		User:       req.User,
 		Schema:     triageSchema,
 		SchemaName: "TriageResult",
+		MaxTokens:  triageMaxTokens,
 	})
 	if err != nil {
 		return domain.TriageResult{}, err
@@ -136,6 +254,7 @@ func (p *Pipeline) analyse(ctx context.Context, inc domain.Incident, triage doma
 		User:       req.User,
 		Schema:     analysisSchema,
 		SchemaName: "Analysis",
+		MaxTokens:  analysisMaxTokens,
 	})
 	if err != nil {
 		return domain.Analysis{}, err
@@ -145,22 +264,4 @@ func (p *Pipeline) analyse(ctx context.Context, inc domain.Incident, triage doma
 		return domain.Analysis{}, fmt.Errorf("parse analysis response: %w", err)
 	}
 	return an, nil
-}
-
-func (p *Pipeline) remediate(ctx context.Context, inc domain.Incident, analysis domain.Analysis) (domain.Patch, error) {
-	req := remediationRequest(inc, analysis)
-	resp, err := p.llm.Complete(ctx, ports.LLMRequest{
-		System:     req.System,
-		User:       req.User,
-		Schema:     patchSchema,
-		SchemaName: "Patch",
-	})
-	if err != nil {
-		return domain.Patch{}, err
-	}
-	var patch domain.Patch
-	if err := resp.Decode(&patch); err != nil {
-		return domain.Patch{}, fmt.Errorf("parse remediation response: %w", err)
-	}
-	return patch, nil
 }

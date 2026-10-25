@@ -1,10 +1,12 @@
 package domain_test
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"tailfix/internal/domain"
 )
 
@@ -42,10 +44,11 @@ func TestJSONTags(t *testing.T) {
 	an := domain.Analysis{RootCause: "rc", AffectedFiles: []string{"a.java"}, Plan: "fix it"}
 	assert.Equal(t, "rc", an.RootCause)
 
-	p := domain.Patch{
-		Files:   map[string]string{"a.java": "content"},
+	b, err := json.Marshal(domain.Patch{
+		Edits:   []domain.FileEdit{{Path: "a.java", OldText: "old", NewText: "new"}},
 		PRTitle: "fix: test",
 		PRBody:  "body",
-	}
-	assert.Equal(t, "content", p.Files["a.java"])
+	})
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"edits":[{"path":"a.java","old_text":"old","new_text":"new"}],"pr_title":"fix: test","pr_body":"body"}`, string(b))
 }

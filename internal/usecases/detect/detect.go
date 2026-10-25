@@ -89,22 +89,41 @@ func (d *Detector) Add(e domain.LogEvent) (domain.Incident, bool) {
 	return inc, true
 }
 
-// extractPattern extracts the first non-whitespace line of the most recent
-// error message — typically an exception class or error type.
+const maxPatternRunes = 120
+
+// extractPattern returns the first line of the most recent error-level message
+// (falling back to the most recent non-empty message), capped at 120 runes.
 // This is the safe synthetic signal sent to the LLM instead of raw log bodies.
 func extractPattern(events []domain.LogEvent) string {
+	if p := latestFirstLine(events, isErrorLevel); p != "" {
+		return p
+	}
+	if p := latestFirstLine(events, func(string) bool { return true }); p != "" {
+		return p
+	}
+	return "unknown error pattern"
+}
+
+func isErrorLevel(level string) bool {
+	return level == "error" || level == "critical"
+}
+
+func latestFirstLine(events []domain.LogEvent, levelOK func(string) bool) string {
 	for i := len(events) - 1; i >= 0; i-- {
+		if !levelOK(events[i].Level) {
+			continue
+		}
 		msg := strings.TrimSpace(events[i].Message)
 		if msg == "" {
 			continue
 		}
 		if idx := strings.IndexByte(msg, '\n'); idx > 0 {
-			return msg[:idx]
+			msg = strings.TrimSpace(msg[:idx])
 		}
-		if len(msg) > 120 {
-			return msg[:120]
+		if runes := []rune(msg); len(runes) > maxPatternRunes {
+			msg = string(runes[:maxPatternRunes])
 		}
 		return msg
 	}
-	return "unknown error pattern"
+	return ""
 }
