@@ -1,5 +1,15 @@
 ingest:
   kind: nop
+  # kind: loki
+  # url: http://localhost:3100
+  # query: '{service=~".+", service!="tailfix"}'
+  # poll_interval: 5s
+  # delay: 2s            # query up to now-delay
+  # lookback: 5m         # re-read window for late entries (once per minute)
+  # max_catchup: 1h      # skip ahead if the cursor falls further behind
+  # page_limit: 1000
+  # auth:
+  #   kind: none         # none | basic | bearer
 
 detect:
   window: 60s
@@ -12,6 +22,9 @@ llm:
 
 scm:
   kind: nop
+
+# state:
+#   kind: memory         # memory | postgres (needs TAILFIX_DATABASE_URL)
 
 # pipeline:
 #   timeout: 10m

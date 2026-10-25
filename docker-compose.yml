@@ -37,6 +37,22 @@ services:
       loki:
         condition: service_healthy
 
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      - POSTGRES_USER=tailfix
+      - POSTGRES_PASSWORD=${TAILFIX_POSTGRES_PASSWORD:-tailfix}
+      - POSTGRES_DB=tailfix
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tailfix -d tailfix"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   tailfix:
     build: .
     volumes:
@@ -44,11 +60,15 @@ services:
     environment:
       - TAILFIX_ANTHROPIC_API_KEY=${TAILFIX_ANTHROPIC_API_KEY:-}
       - TAILFIX_GITHUB_TOKEN=${TAILFIX_GITHUB_TOKEN:-}
+      - TAILFIX_DATABASE_URL=postgres://tailfix:${TAILFIX_POSTGRES_PASSWORD:-tailfix}@postgres:5432/tailfix?sslmode=disable
     depends_on:
       loki:
+        condition: service_healthy
+      postgres:
         condition: service_healthy
     restart: on-failure
 
 volumes:
   loki-data:
+  postgres-data:
   grafana-data:

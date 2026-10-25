@@ -4,8 +4,21 @@
 ingest:
   kind: loki
   url: http://loki:3100
-  query: '{level="error"}'
+  # Read the application services only: tailfix's own error logs must never
+  # become incidents, and the demo infrastructure (Loki, Promtail, Grafana,
+  # Postgres) logs errors that are not yours to fix. Level detection happens
+  # inside tailfix, so the query does not need to filter by level.
+  query: '{service=~".+", service!~"tailfix|loki|promtail|grafana|postgres"}'
   poll_interval: 10s
+  # auth:
+  #   kind: basic            # none | basic | bearer
+  #   username: "123456"     # Grafana Cloud: instance ID
+  #   tenant: acme           # optional X-Scope-OrgID
+  #   # secret from TAILFIX_LOKI_PASSWORD (basic) / TAILFIX_LOKI_TOKEN (bearer)
+
+# Keeps the Loki cursor across restarts; TAILFIX_DATABASE_URL is set in docker-compose.yml.
+state:
+  kind: postgres
 
 llm:
   kind: stub          # change to: anthropic (requires TAILFIX_ANTHROPIC_API_KEY)

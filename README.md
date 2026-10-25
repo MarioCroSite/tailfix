@@ -14,7 +14,10 @@ Loki error burst → sanitize → detect → triage → analyse → remediate �
 
 | Feature | Details |
 |---|---|
-| **Loki ingest** | Long-polls the Loki HTTP API with a configurable LogQL query |
+| **Lossless Loki ingest** | Polls `query_range` and pages through every range, so no entry is dropped however many arrive; re-reads a lookback window for late entries; supports `none`, `basic` (incl. Grafana Cloud) and `bearer` auth with an optional tenant |
+| **Persistent cursor** | With `state.kind: postgres` the Loki position survives restarts, so errors logged while tailfix was down are still read; a second instance waits as a hot standby |
+| **Multiline stack traces** | Traces shipped one line per Loki entry (Java/Kotlin, Python, Go, Node) are joined back into one event |
+| **Level detection** | Error level from Loki labels, JSON, logfmt or plain text (`ERROR`, `err`, `fatal`, `SEVERE`, …); a stack trace counts as an error even when logged at `INFO`/`WARN`; non-errors are ignored |
 | **Burst detection** | Sliding-window detector fires when error rate or critical burst threshold is crossed |
 | **Concurrent ingest workers** | Each `targets:` entry with a `loki_query` gets its own goroutine + detector — multiple repos are monitored fully in parallel |
 | **Bounded pipeline concurrency** | Up to 5 LLM+GitHub pipelines run simultaneously; a channel semaphore prevents unbounded goroutine growth |
@@ -75,7 +78,7 @@ flowchart TD
 
 ### Stage details
 
-1. **Ingest** — Loki adapter polls `GET /loki/api/v1/query_range` every `poll_interval`. Each log entry becomes a `domain.LogEvent` (timestamp, level, service, message). A `flow_id` is attached to the context at the start of each incident run so every downstream log line can be correlated.
+1. **Ingest** — Loki adapter polls `GET /loki/api/v1/query_range` every `poll_interval`, up to `now - delay`, and keeps requesting pages until a page comes back short, so bursts larger than `page_limit` are read completely. The cursor only advances after a whole range was read; a failed request is retried from the same cursor. Once a minute it also re-reads the last `lookback` window for entries that reached Loki late, dropping ones already seen. Stack-trace continuation lines are joined onto their header line per stream, the level is resolved (labels → JSON → logfmt → text, with the stack-trace override), and each entry becomes a `domain.LogEvent`. Only error-level events continue. A `flow_id` is attached to the context at the start of each incident run so every downstream log line can be correlated.
 
 2. **Sanitize** — Before the event enters the detector, `sanitizer.Redact` replaces sensitive values with `[REDACTED]`. Patterns covered: `key=value`, `"key": "value"`, `key: value`, and `Authorization: Bearer/Basic <token>`. Case-insensitive.
 
@@ -220,8 +223,22 @@ Full reference for `config.yaml`:
 ingest:
   kind: loki              # "loki" | "nop" (default: nop)
   url: http://localhost:3100
-  query: '{app="my-service", level="error"}'
+  query: '{app="my-service"}'   # level filtering happens inside tailfix
   poll_interval: 10s      # default: 5s
+  delay: 2s               # query up to now-delay; Loki may accept entries late (default: 2s)
+  lookback: 5m            # once a minute, re-read this window for late entries (default: 5m)
+  max_catchup: 1h         # if the cursor lags further, skip ahead with a warning (default: 1h)
+  page_limit: 1000        # entries per query_range page (default: 1000)
+  auth:
+    kind: none            # none | basic | bearer (default: none)
+    # username: "123456"  # basic only; Grafana Cloud: instance ID
+    # tenant: acme        # optional X-Scope-OrgID header
+    # secret_env: MY_VAR  # env var holding the password/token
+    #                     # (default: TAILFIX_LOKI_PASSWORD / TAILFIX_LOKI_TOKEN)
+
+# ── State ─────────────────────────────────────────────────────────────────────
+state:
+  kind: memory            # memory | postgres (default: memory; postgres needs TAILFIX_DATABASE_URL)
 
 # ── Burst detection ───────────────────────────────────────────────────────────
 detect:
@@ -282,13 +299,18 @@ targets:
   - service: spring-demo
     repo_url: https://github.com/myorg/spring-demo.git
     base_branch: main
-    loki_query: '{service="spring-demo", level="error"}'  # dedicated reader
+    loki_query: '{service="spring-demo"}'  # dedicated reader
   - service: payments-api
     repo_url: https://github.com/myorg/payments-api.git
     base_branch: develop
     loki_url: http://loki-eu:3100                         # different Loki instance
-    loki_query: '{service="payments-api", level="error"}'
+    loki_query: '{service="payments-api"}'
+    loki_auth:                                            # optional; inherits ingest.auth when omitted
+      kind: bearer
+      secret_env: EU_LOKI_TOKEN
 ```
+
+Unknown keys in `config.yaml` are rejected at startup, so typos and removed options fail loudly.
 
 ### Environment variables
 
@@ -296,6 +318,52 @@ targets:
 |---|---|---|
 | `TAILFIX_ANTHROPIC_API_KEY` | when `llm.kind: anthropic` | Anthropic API key |
 | `TAILFIX_GITHUB_TOKEN` | when `scm.kind: github` or `targets:` is set | GitHub fine-grained token with Contents and Pull requests read & write on the target repos (organisations may require admin approval) |
+| `TAILFIX_LOKI_PASSWORD` | when a Loki auth block has `kind: basic` | Loki password (Grafana Cloud: an access-policy token); `secret_env` picks another variable name |
+| `TAILFIX_LOKI_TOKEN` | when a Loki auth block has `kind: bearer` | Loki bearer token; `secret_env` picks another variable name |
+| `TAILFIX_DATABASE_URL` | when `state.kind: postgres` | PostgreSQL connection URL, e.g. `postgres://tailfix:…@db:5432/tailfix?sslmode=require` |
+
+#### Secrets from files (`_FILE`)
+
+Every secret above can instead be read from a file: set `<NAME>_FILE` to the file's path (for example `TAILFIX_GITHUB_TOKEN_FILE=/run/secrets/github_token`). This is the convention used by the official Docker images (`POSTGRES_PASSWORD_FILE`, …) and lets Docker secrets, Kubernetes Secrets, or a Vault/Secrets Manager agent hand tailfix its credentials without putting them in the environment. One trailing newline is trimmed. Setting both `<NAME>` and `<NAME>_FILE` is a startup error. Secrets are never read from `config.yaml` and never logged.
+
+```yaml
+# docker-compose.yml
+services:
+  tailfix:
+    environment:
+      - TAILFIX_GITHUB_TOKEN_FILE=/run/secrets/github_token
+    secrets: [github_token]
+secrets:
+  github_token:
+    file: ./secrets/github_token.txt
+```
+
+```yaml
+# Kubernetes container spec
+env:
+  - name: TAILFIX_GITHUB_TOKEN_FILE
+    value: /etc/tailfix/github_token
+volumeMounts:
+  - { name: tailfix-secrets, mountPath: /etc/tailfix, readOnly: true }
+# volumes: - { name: tailfix-secrets, secret: { secretName: tailfix } }
+```
+
+---
+
+## State (PostgreSQL)
+
+tailfix keeps its own state in a `ports.StateStore`. GitHub remains the source of truth for anything about PRs; the store holds only what tailfix produces itself.
+
+- **What is stored (phase 8):** the Loki cursor per source (`ingest_cursors` table). Schema migrations are embedded in the binary and applied on startup.
+- **`state.kind: memory`** (default) — nothing survives a restart; tailfix starts reading from "now" each time.
+- **`state.kind: postgres`** — set `TAILFIX_DATABASE_URL` (or `_FILE`). After a restart tailfix resumes from the stored cursor (at most `ingest.max_catchup` back), so errors logged while it was down are still processed. If the database is unset or unreachable at startup, tailfix exits with an error; if a cursor write fails later, it keeps reading with the in-memory cursor and logs the error.
+- **Multiple instances** — each Loki source is owned through a PostgreSQL advisory lock. A second instance with the same config waits and takes over when the first stops or loses its database connection.
+
+### Ingest caveats
+
+- **Exclude tailfix's own logs.** If tailfix's output reaches the Loki query, its own error lines become incidents. The shipped Compose config uses `{service=~".+", service!~"tailfix|loki|promtail|grafana|postgres"}`, which also keeps the demo infrastructure's own error logs out.
+- **Very late entries.** Entries that reach Loki more than `ingest.lookback` after their timestamp (e.g. a log shipper buffering through a long outage) are not read. Entries stamped before the cursor tailfix started from are not re-read either, so a restart never re-emits already processed entries.
+- **More than `page_limit` entries with the same nanosecond timestamp** cannot be paged through; tailfix logs a warning and skips the excess.
 
 ---
 
@@ -318,11 +386,11 @@ targets:
   - service: spring-demo
     repo_url: https://github.com/myorg/spring-demo.git
     base_branch: main
-    loki_query: '{service="spring-demo", level="error"}'
+    loki_query: '{service="spring-demo"}'
   - service: payments-ts
     repo_url: https://github.com/myorg/payments-ts.git
     base_branch: develop
-    loki_query: '{service="payments-ts", level="error"}'
+    loki_query: '{service="payments-ts"}'
 ```
 
 Routing logic:
@@ -416,16 +484,18 @@ The included `docker-compose.yml` starts a full local observability stack:
 │  └──────────┘               ┌────────▼────────┐  │
 │                              │    tailfix      │  │
 │  ┌──────────┐  query Loki   │  (this agent)   │  │
-│  │ Grafana  │ ◀────────────  └─────────────────┘  │
-│  │  :3000   │                                     │
-│  └──────────┘                                     │
+│  │ Grafana  │ ◀────────────  └────────┬────────┘  │
+│  │  :3000   │                 cursor  │           │
+│  └──────────┘               ┌────────▼────────┐  │
+│                              │ Postgres :5432  │  │
+│                              └─────────────────┘  │
 └──────────────────────────────────────────────────┘
 ```
 
 ```bash
 # 1. Copy and fill in API keys
 cp .env.example .env
-# edit .env: TAILFIX_ANTHROPIC_API_KEY + TAILFIX_GITHUB_TOKEN
+# edit .env: TAILFIX_ANTHROPIC_API_KEY + TAILFIX_GITHUB_TOKEN + TAILFIX_POSTGRES_PASSWORD
 
 # 2. Start the stack
 docker compose up --build -d
@@ -436,6 +506,8 @@ open http://localhost:3000   # Loki is pre-configured as a datasource
 # 4. Tear down
 docker compose down -v
 ```
+
+The `postgres` service stores tailfix's state (named volume `postgres-data`); its password comes from `TAILFIX_POSTGRES_PASSWORD` in `.env` (default `tailfix` for local use only), and `docker-compose.yml` builds `TAILFIX_DATABASE_URL` from it.
 
 Promtail uses Docker service discovery — it automatically scrapes stdout/stderr from all containers on the Docker socket and ships them to Loki tagged with the `service` label.
 
@@ -448,6 +520,7 @@ To use real providers, edit `docker/tailfix/config.yaml` and change `llm.kind: s
 ```bash
 make build    # compile to bin/tailfix
 make test     # go test ./...
+make test-integration  # starts Compose postgres and runs the PostgreSQL state-store tests
 make vet      # go vet ./...
 make lint     # golangci-lint run ./...
 make cover    # test + coverage gate (≥ 80%)
@@ -523,7 +596,8 @@ tailfix/
 
 ## Roadmap
 
-- **Phase 8 — ingest and detection:** Loki `/tail` WebSocket with catch-up via `query_range` (no polling delay, no lost entries above the 500-entry page), error signature + cooldown so one ongoing error produces one PR, flexible log-level detection (`ERROR`, `fatal`, stack traces logged at the wrong level), and stack-trace → repository path mapping for Java, Kotlin, TypeScript, Python, and Go.
-- **Phase 9 — CI feedback loop:** watch CI on the draft PR via the GitHub Checks API; when CI fails, feed the failure back to the LLM and push a follow-up commit (bounded attempts), or comment on the PR when giving up.
+- **Phase 8 — reliable ingest (delivered):** paginated, lossless Loki polling with lookback for late entries, Loki auth (`none` / `basic` / `bearer`, tenant), multiline stack-trace reassembly, format-agnostic level detection, PostgreSQL state store with a persistent cursor and standby instances, and `_FILE` secrets.
+- **Phase 9 — error signatures and PR dedup:** stack-trace parsing for Java, Kotlin, TypeScript, Python and Go mapped onto the repository tree; an error signature (service + error type + first in-repo frame) so one error produces one PR; detection per signature; dedup against GitHub (open PR → skip, merged/closed → new PR referencing the previous one, `tailfix:ignore` label to silence); a GitHub issue with the analysis when an error is not fixable in code; configurable branch names such as `bug/PAY-3f9a1c-nullpointer-findbyuser`.
+- **Phase 10 — CI feedback loop:** watch CI on the draft PR via the GitHub Checks API; when CI fails, feed the failure back to the LLM and push a follow-up commit (bounded attempts), or comment on the PR when giving up.
 
-Until phase 8 ships, a long outage can produce several draft PRs for the same error, and incident IDs restart on every process restart.
+Until phase 9 ships, a long outage can produce several draft PRs for the same error, and incident IDs restart on every process restart.

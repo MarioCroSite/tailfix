@@ -1,10 +1,15 @@
-.PHONY: build test vet lint cover run
+.PHONY: build test test-integration vet lint cover run
 
 build:
 	go build -o bin/tailfix ./cmd/tailfix
 
 test:
 	go test ./...
+
+# Runs the PostgreSQL state-store tests against the Compose postgres service.
+test-integration:
+	docker compose up -d --wait postgres
+	TAILFIX_TEST_DATABASE_URL="postgres://tailfix:$${TAILFIX_POSTGRES_PASSWORD:-tailfix}@localhost:5432/tailfix?sslmode=disable" go test ./internal/adapters/state/... -count=1 -v
 
 vet:
 	go vet ./...

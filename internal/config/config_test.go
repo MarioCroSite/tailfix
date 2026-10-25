@@ -44,6 +44,11 @@ func TestLoadDefaults(t *testing.T) {
 	assert.Equal(t, 2*time.Minute, cfg.LLM.Timeout)
 	assert.Equal(t, 10*time.Minute, cfg.Pipeline.Timeout)
 	assert.Equal(t, 2, cfg.Pipeline.RemediationAttempts)
+	assert.Equal(t, 2*time.Second, cfg.Ingest.Delay)
+	assert.Equal(t, 5*time.Minute, cfg.Ingest.Lookback)
+	assert.Equal(t, time.Hour, cfg.Ingest.MaxCatchup)
+	assert.Equal(t, 1000, cfg.Ingest.PageLimit)
+	assert.Equal(t, "memory", cfg.State.Kind)
 }
 
 func writeConfig(t *testing.T, content string) string {
@@ -160,4 +165,98 @@ func TestValidatePassesForNonLokiIngest(t *testing.T) {
 		Pipeline: config.PipelineConfig{RemediationAttempts: 2},
 	}
 	assert.NoError(t, cfg.Validate())
+}
+
+func TestLoadRejectsUnknownKeys(t *testing.T) {
+	_, err := config.Load(writeConfig(t, `
+ingest:
+  kind: nop
+  bogus: 1
+`))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "bogus")
+}
+
+func TestValidateLokiAuth(t *testing.T) {
+	cases := []struct {
+		name    string
+		auth    string
+		wantErr string
+	}{
+		{"none", "{kind: none}", ""},
+		{"empty", "{kind: \"\"}", ""},
+		{"bearer", "{kind: bearer}", ""},
+		{"basic with username", "{kind: basic, username: u}", ""},
+		{"basic without username", "{kind: basic}", "username"},
+		{"unknown kind", "{kind: ftp}", "ftp"},
+	}
+	for _, tc := range cases {
+		t.Run("ingest/"+tc.name, func(t *testing.T) {
+			_, err := config.Load(writeConfig(t, `
+ingest:
+  kind: loki
+  url: http://loki:3100
+  query: '{app="x"}'
+  auth: `+tc.auth+`
+`))
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantErr)
+		})
+		t.Run("target/"+tc.name, func(t *testing.T) {
+			_, err := config.Load(writeConfig(t, `
+targets:
+  - service: svc
+    repo_url: https://github.com/o/r
+    loki_url: http://loki-eu:3100
+    loki_query: '{app="svc"}'
+    loki_auth: `+tc.auth+`
+`))
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
+}
+
+func TestValidateStateKind(t *testing.T) {
+	_, err := config.Load(writeConfig(t, "state:\n  kind: redis\n"))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "state.kind")
+
+	cfg, err := config.Load(writeConfig(t, "state:\n  kind: postgres\n"))
+	require.NoError(t, err)
+	assert.Equal(t, "postgres", cfg.State.Kind)
+}
+
+func TestValidateIngestLimits(t *testing.T) {
+	_, err := config.Load(writeConfig(t, "ingest:\n  kind: loki\n  url: http://loki:3100\n  query: '{app=\"x\"}'\n  page_limit: 0\n"))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "ingest.page_limit")
+
+	_, err = config.Load(writeConfig(t, "ingest:\n  lookback: -1s\n"))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "ingest.lookback")
+}
+
+func TestSecretEnvName(t *testing.T) {
+	cases := []struct {
+		auth config.LokiAuthConfig
+		want string
+	}{
+		{config.LokiAuthConfig{Kind: "basic"}, "TAILFIX_LOKI_PASSWORD"},
+		{config.LokiAuthConfig{Kind: "bearer"}, "TAILFIX_LOKI_TOKEN"},
+		{config.LokiAuthConfig{Kind: "basic", SecretEnv: "EU_LOKI_PW"}, "EU_LOKI_PW"},
+		{config.LokiAuthConfig{Kind: "none"}, ""},
+		{config.LokiAuthConfig{}, ""},
+	}
+	for _, tc := range cases {
+		assert.Equal(t, tc.want, tc.auth.SecretEnvName(), "%+v", tc.auth)
+	}
 }

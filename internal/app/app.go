@@ -3,16 +3,19 @@ package app
 import (
 	"context"
 	"fmt"
-	"os"
 	"strings"
 	"sync"
+	"time"
 
 	lokiAdapter "tailfix/internal/adapters/ingest/loki"
 	anthropicAdapter "tailfix/internal/adapters/llm/anthropic"
 	githubAdapter "tailfix/internal/adapters/scm/github"
+	memoryState "tailfix/internal/adapters/state/memory"
+	postgresState "tailfix/internal/adapters/state/postgres"
 	"tailfix/internal/adapters/stub"
 	"tailfix/internal/config"
 	"tailfix/internal/domain"
+	"tailfix/internal/logparse"
 	"tailfix/internal/obs"
 	"tailfix/internal/ports"
 	"tailfix/internal/sanitizer"
@@ -57,8 +60,12 @@ func Run(ctx context.Context, cfgPath string) error {
 	var provider ports.LLMProvider
 	switch cfg.LLM.Kind {
 	case "anthropic":
+		apiKey, secretErr := config.Secret("TAILFIX_ANTHROPIC_API_KEY")
+		if secretErr != nil {
+			return fmt.Errorf("anthropic provider: %w", secretErr)
+		}
 		p, anthropicErr := anthropicAdapter.New(anthropicAdapter.Config{
-			APIKey:  os.Getenv("TAILFIX_ANTHROPIC_API_KEY"),
+			APIKey:  apiKey,
 			Model:   cfg.LLM.Model,
 			BaseURL: cfg.LLM.BaseURL,
 			Timeout: cfg.LLM.Timeout,
@@ -77,12 +84,19 @@ func Run(ctx context.Context, cfgPath string) error {
 		return fmt.Errorf("unsupported llm.kind %q", cfg.LLM.Kind)
 	}
 
+	// Resolved lazily so configs without GitHub never require the token.
+	githubToken := func() (string, error) { return config.Secret("TAILFIX_GITHUB_TOKEN") }
+
 	var defaultTarget ports.PRTarget
 	var defaultFetcher ports.FileFetcher
 	switch cfg.SCM.Kind {
 	case "github":
+		token, secretErr := githubToken()
+		if secretErr != nil {
+			return fmt.Errorf("github adapter: %w", secretErr)
+		}
 		opener, ghErr := githubAdapter.New(githubAdapter.Config{
-			Token:      os.Getenv("TAILFIX_GITHUB_TOKEN"),
+			Token:      token,
 			Owner:      cfg.SCM.Owner,
 			Repo:       cfg.SCM.Repo,
 			BaseBranch: cfg.SCM.BaseBranch,
@@ -111,8 +125,12 @@ func Run(ctx context.Context, cfgPath string) error {
 		if baseBranch == "" {
 			baseBranch = "main"
 		}
+		token, secretErr := githubToken()
+		if secretErr != nil {
+			return fmt.Errorf("github adapter for service %q: %w", t.Service, secretErr)
+		}
 		opener, ghErr := githubAdapter.New(githubAdapter.Config{
-			Token:      os.Getenv("TAILFIX_GITHUB_TOKEN"),
+			Token:      token,
 			Owner:      owner,
 			Repo:       repo,
 			BaseBranch: baseBranch,
@@ -161,6 +179,10 @@ func Run(ctx context.Context, cfgPath string) error {
 					if !ok {
 						return
 					}
+					// Only errors become incidents; the level is resolved by the source.
+					if !logparse.IsError(e.Level) {
+						continue
+					}
 					e.Message = sanitizer.Redact(e.Message)
 					inc, fired := det.Add(e)
 					if !fired {
@@ -205,18 +227,50 @@ func Run(ctx context.Context, cfgPath string) error {
 		}()
 	}
 
+	store, err := openState(ctx, cfg.State.Kind)
+	if err != nil {
+		return err
+	}
+	defer store.Close() //nolint:errcheck
+
+	// newLokiSource resolves credentials up front so a missing secret fails
+	// startup before any worker runs.
+	newLokiSource := func(url, query string, auth config.LokiAuthConfig) (*lokiAdapter.Source, error) {
+		a, authErr := lokiAuth(auth)
+		if authErr != nil {
+			return nil, authErr
+		}
+		return lokiAdapter.New(lokiAdapter.Config{
+			URL:          url,
+			Query:        query,
+			PollInterval: cfg.Ingest.PollInterval,
+			Delay:        cfg.Ingest.Delay,
+			Lookback:     cfg.Ingest.Lookback,
+			MaxCatchup:   cfg.Ingest.MaxCatchup,
+			PageLimit:    cfg.Ingest.PageLimit,
+			Auth:         a,
+			State:        store,
+			Logger:       logger,
+		}), nil
+	}
+
+	type worker struct {
+		src   ports.LogSource
+		route serviceRoute
+	}
+	defaultRoute := serviceRoute{target: defaultTarget, fetcher: defaultFetcher}
+	var workers []worker
+
 	// Default ingest worker — reads all services from the shared stream.
-	workers := 1
 	switch cfg.Ingest.Kind {
 	case "loki":
-		src := lokiAdapter.New(lokiAdapter.Config{
-			URL:          cfg.Ingest.URL,
-			Query:        cfg.Ingest.Query,
-			PollInterval: cfg.Ingest.PollInterval,
-		})
-		runWorker(src, detect.New(detCfg), serviceRoute{target: defaultTarget, fetcher: defaultFetcher})
+		src, srcErr := newLokiSource(cfg.Ingest.URL, cfg.Ingest.Query, cfg.Ingest.Auth)
+		if srcErr != nil {
+			return fmt.Errorf("ingest: %w", srcErr)
+		}
+		workers = append(workers, worker{src, defaultRoute})
 	case "nop", "":
-		runWorker(&nopSource{}, detect.New(detCfg), serviceRoute{target: defaultTarget, fetcher: defaultFetcher})
+		workers = append(workers, worker{&nopSource{}, defaultRoute})
 	default:
 		return fmt.Errorf("unsupported ingest.kind %q", cfg.Ingest.Kind)
 	}
@@ -230,24 +284,31 @@ func Run(ctx context.Context, cfgPath string) error {
 		if lokiURL == "" {
 			lokiURL = cfg.Ingest.URL
 		}
+		auth := cfg.Ingest.Auth
+		if t.LokiAuth != nil {
+			auth = *t.LokiAuth
+		}
 		route, found := routingTable[t.Service]
 		if !found {
-			route = serviceRoute{target: defaultTarget, fetcher: defaultFetcher}
+			route = defaultRoute
 		}
-		src := lokiAdapter.New(lokiAdapter.Config{
-			URL:          lokiURL,
-			Query:        t.LokiQuery,
-			PollInterval: cfg.Ingest.PollInterval,
-		})
-		runWorker(src, detect.New(detCfg), route)
-		workers++
+		src, srcErr := newLokiSource(lokiURL, t.LokiQuery, auth)
+		if srcErr != nil {
+			return fmt.Errorf("ingest for service %q: %w", t.Service, srcErr)
+		}
+		workers = append(workers, worker{src, route})
+	}
+
+	for _, w := range workers {
+		runWorker(w.src, detect.New(detCfg), w.route)
 	}
 
 	logger.Info("tailfix started",
 		"ingest", cfg.Ingest.Kind,
 		"llm", cfg.LLM.Kind,
 		"scm", cfg.SCM.Kind,
-		"workers", workers,
+		"workers", len(workers),
+		"state", cfg.State.Kind,
 		"max_pipelines", maxConcurrentPipelines,
 	)
 
@@ -279,4 +340,48 @@ func enrichWithSource(ctx context.Context, inc domain.Incident, fetcher ports.Fi
 		})
 	}
 	return inc
+}
+
+// openState builds the configured state store; postgres fails fast when the
+// database is unset or unreachable.
+func openState(ctx context.Context, kind string) (ports.StateStore, error) {
+	if kind != "postgres" {
+		return memoryState.New(), nil
+	}
+	dsn, err := config.Secret("TAILFIX_DATABASE_URL")
+	if err != nil {
+		return nil, fmt.Errorf("state: %w", err)
+	}
+	if dsn == "" {
+		return nil, fmt.Errorf("state: TAILFIX_DATABASE_URL is required when state.kind is postgres")
+	}
+	connectCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	store, err := postgresState.Open(connectCtx, dsn)
+	if err != nil {
+		return nil, fmt.Errorf("state: %w", err)
+	}
+	return store, nil
+}
+
+// lokiAuth resolves the secret for a Loki auth block from its env var.
+func lokiAuth(a config.LokiAuthConfig) (lokiAdapter.Auth, error) {
+	kind := a.Kind
+	if kind == "" {
+		kind = "none"
+	}
+	out := lokiAdapter.Auth{Kind: kind, Username: a.Username, Tenant: a.Tenant}
+	envName := a.SecretEnvName()
+	if envName == "" {
+		return out, nil
+	}
+	secret, err := config.Secret(envName)
+	if err != nil {
+		return lokiAdapter.Auth{}, err
+	}
+	if secret == "" {
+		return lokiAdapter.Auth{}, fmt.Errorf("%s is required when loki auth kind is %s", envName, kind)
+	}
+	out.Secret = secret
+	return out, nil
 }
