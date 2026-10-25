@@ -25,6 +25,13 @@ type StateStore interface {
 	PruneOccurrences(ctx context.Context, before time.Time) error
 	// TryLockSignature is non-blocking; ok=false means another holder has it.
 	TryLockSignature(ctx context.Context, repo, sig string) (release func(), ok bool, err error)
+
+	// CI watches, keyed by repo and PR number.
+	CreateWatchIfAbsent(ctx context.Context, w domain.CIWatch) (created bool, err error)
+	SaveWatch(ctx context.Context, w domain.CIWatch) error
+	Watches(ctx context.Context, state string) ([]domain.CIWatch, error)
+	// PruneWatches deletes terminal watches last checked before the given time.
+	PruneWatches(ctx context.Context, before time.Time) error
 }
 
 // SourceLock is exclusive ownership of one log source across tailfix instances.

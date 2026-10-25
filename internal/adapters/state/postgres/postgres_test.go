@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"tailfix/internal/adapters/state/statetest"
+	"tailfix/internal/domain"
 	"tailfix/internal/ports"
 )
 
@@ -101,4 +102,20 @@ func TestOpenInvalidDSN(t *testing.T) {
 func TestOpenSizesPoolForLocksAndPipelines(t *testing.T) {
 	s := openTest(t)
 	assert.GreaterOrEqual(t, s.pool.Config().MaxConns, int32(defaultMaxConns))
+}
+
+func TestWatchArgsEncodesHistoryAndZeroCheckedAt(t *testing.T) {
+	w := domain.CIWatch{Repo: "o/r", PRNumber: 5, State: domain.WatchWatching,
+		History: []domain.CIAttempt{{Attempt: 1, Cause: "c"}}}
+	args, err := watchArgs(w)
+	require.NoError(t, err)
+	require.Len(t, args, 12)
+	assert.Nil(t, args[11], "an unset head_since is stored as NULL")
+	assert.Nil(t, args[9], "an unset checked_at is stored as NULL")
+	assert.Contains(t, string(args[10].([]byte)), `"cause":"c"`)
+
+	w.CheckedAt = time.Unix(100, 0)
+	args, err = watchArgs(w)
+	require.NoError(t, err)
+	assert.Equal(t, time.Unix(100, 0), args[9])
 }

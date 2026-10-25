@@ -19,6 +19,7 @@ import (
 	"tailfix/internal/ports"
 	"tailfix/internal/repomap"
 	"tailfix/internal/sanitizer"
+	"tailfix/internal/usecases/ciwatch"
 	"tailfix/internal/usecases/dedup"
 	detect "tailfix/internal/usecases/detect"
 	pipeline "tailfix/internal/usecases/pipeline"
@@ -111,14 +112,24 @@ func Run(ctx context.Context, cfgPath string) error {
 		}
 		opener.WithResilience(cfg.Resilience)
 		name := owner + "/" + repo
-		return &route{
+		r := &route{
 			repo:    name,
 			target:  opener,
 			fetcher: opener,
 			tracker: opener,
 			index:   repomap.NewCache(opener, repoTreeTTL, nil),
 			checker: dedup.NewChecker(opener, store, name, cfg.SCM.Label, cfg.SCM.IgnoreLabel, nil),
-		}, nil
+		}
+		if cfg.CI.Enabled {
+			r.ci = ciwatch.NewWatcher(opener, provider, r.index.Index, ciwatch.Config{
+				MaxAttempts:  cfg.CI.MaxAttempts,
+				StartTimeout: cfg.CI.StartTimeout,
+				MaxWatch:     cfg.CI.MaxWatch,
+				LLMAttempts:  cfg.Pipeline.RemediationAttempts,
+				BaseBranch:   baseBranch,
+			}, nil, logger)
+		}
+		return r, nil
 	}
 
 	var fallback *route
@@ -187,6 +198,15 @@ func Run(ctx context.Context, cfgPath string) error {
 		log:          logger,
 		maxPipelines: maxConcurrentPipelines,
 	})
+
+	ciWatchers := map[string]visitor{}
+	for _, r := range append([]*route{fallback}, mapValues(routes)...) {
+		if r.ci != nil {
+			ciWatchers[r.repo] = r.ci
+		}
+	}
+	poll := newPoller(store, func(repo string) visitor { return ciWatchers[repo] },
+		cfg.CI.PollInterval, disp.sem, time.Now, logger)
 
 	var wg sync.WaitGroup
 	// runWorker forwards error events from src to the dispatcher.
@@ -297,10 +317,14 @@ func Run(ctx context.Context, cfgPath string) error {
 				return
 			case now := <-ticker.C:
 				disp.tick(ctx)
+				poll.tick(ctx)
 				if now.Sub(lastPrune) >= pruneEvery {
 					lastPrune = now
 					if pruneErr := store.PruneOccurrences(ctx, now.Add(-occurrenceRetention)); pruneErr != nil {
 						logger.Warn("prune occurrences", "err", pruneErr)
+					}
+					if pruneErr := store.PruneWatches(ctx, now.Add(-occurrenceRetention)); pruneErr != nil {
+						logger.Warn("prune CI watches", "err", pruneErr)
 					}
 				}
 			}
@@ -313,13 +337,23 @@ func Run(ctx context.Context, cfgPath string) error {
 		"scm", cfg.SCM.Kind,
 		"workers", len(workers),
 		"state", cfg.State.Kind,
+		"ci_watch", cfg.CI.Enabled && len(ciWatchers) > 0,
 		"max_pipelines", maxConcurrentPipelines,
 	)
 
 	<-ctx.Done()
 	wg.Wait()
 	disp.wait()
+	poll.wait()
 	return nil
+}
+
+func mapValues(m map[string]*route) []*route {
+	out := make([]*route, 0, len(m))
+	for _, r := range m {
+		out = append(out, r)
+	}
+	return out
 }
 
 // openState builds the configured state store; postgres fails fast when the

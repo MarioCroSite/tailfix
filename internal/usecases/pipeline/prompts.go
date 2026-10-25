@@ -42,6 +42,7 @@ Return search/replace edits:
 - old_text must be copied exactly from the file, including whitespace, and must match exactly one location.
 - Edit only the files listed below; never create new files.
 - Never add dependencies or change build, CI, dependency or configuration files.
+- Never modify or delete existing test code. You may add a test for the fixed case only by inserting whole new lines into an existing test file.
 - If the fix requires such a change, or cannot be made in the listed files, return an empty edits list.`
 
 // remediationRequest builds the remediation prompt over the editable files.

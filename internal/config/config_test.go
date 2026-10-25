@@ -42,6 +42,11 @@ func TestLoadDefaults(t *testing.T) {
 	assert.Equal(t, "TAILFIX", cfg.SCM.Team)
 	assert.Equal(t, "tailfix", cfg.SCM.Label)
 	assert.Equal(t, "tailfix:ignore", cfg.SCM.IgnoreLabel)
+	assert.True(t, cfg.CI.Enabled)
+	assert.Equal(t, time.Minute, cfg.CI.PollInterval)
+	assert.Equal(t, 30*time.Minute, cfg.CI.StartTimeout)
+	assert.Equal(t, 6*time.Hour, cfg.CI.MaxWatch)
+	assert.Equal(t, 3, cfg.CI.MaxAttempts)
 	assert.Equal(t, 5*time.Second, cfg.Ingest.PollInterval)
 	assert.Equal(t, resilience.DefaultConfig(), cfg.Resilience)
 	assert.Equal(t, 2*time.Minute, cfg.LLM.Timeout)
@@ -313,4 +318,18 @@ targets:
 
 	_, err = config.Load(writeConfig(t, "detect:\n  min_occurrences: 0\n"))
 	assert.Error(t, err)
+}
+
+func TestValidateCI(t *testing.T) {
+	for name, yaml := range map[string]string{
+		"zero attempts":            "ci:\n  max_attempts: 0\n",
+		"zero poll":                "ci:\n  poll_interval: 0s\n",
+		"watch shorter than start": "ci:\n  max_watch: 10m\n  start_timeout: 30m\n",
+	} {
+		_, err := config.Load(writeConfig(t, yaml))
+		assert.Error(t, err, name)
+	}
+	cfg, err := config.Load(writeConfig(t, "ci:\n  enabled: false\n"))
+	require.NoError(t, err)
+	assert.False(t, cfg.CI.Enabled)
 }

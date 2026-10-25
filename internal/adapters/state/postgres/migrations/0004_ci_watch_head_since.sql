@@ -1,0 +1,1 @@
+ALTER TABLE ci_watches ADD COLUMN head_since TIMESTAMPTZ;

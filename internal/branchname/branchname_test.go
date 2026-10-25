@@ -71,3 +71,9 @@ func TestValidateTeam(t *testing.T) {
 		assert.Error(t, branchname.ValidateTeam(bad), bad)
 	}
 }
+
+func TestTemplateString(t *testing.T) {
+	tp, err := branchname.Parse("hotfix/{signature}")
+	require.NoError(t, err)
+	assert.Equal(t, "hotfix/{signature}", tp.String())
+}

@@ -10,7 +10,8 @@ import (
 
 // Validate checks edits against the provided source files and returns the
 // changed files only when there are no diagnostics. Checks, in order: every
-// path is editable and was provided as context, every edit applies cleanly,
+// path is editable and was provided as context, test files only gain whole
+// new lines, every edit applies cleanly,
 // something actually changed, and changed Go files still parse.
 func Validate(originals map[string]string, edits []domain.FileEdit) (map[string]string, []string) {
 	normalized := make([]domain.FileEdit, len(edits))
@@ -24,6 +25,12 @@ func Validate(originals map[string]string, edits []domain.FileEdit) (map[string]
 		}
 		if _, ok := originals[e.Path]; !ok {
 			diags = append(diags, e.Path+": not provided as context (new files are not allowed)")
+			continue
+		}
+		if IsTestFile(e.Path) {
+			if d := checkTestEdit(originals[e.Path], e); d != "" {
+				diags = append(diags, d)
+			}
 		}
 	}
 	if len(diags) > 0 {

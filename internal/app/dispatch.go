@@ -13,6 +13,7 @@ import (
 	"tailfix/internal/ports"
 	"tailfix/internal/repomap"
 	"tailfix/internal/signature"
+	"tailfix/internal/usecases/ciwatch"
 	"tailfix/internal/usecases/dedup"
 	"tailfix/internal/usecases/detect"
 	"tailfix/internal/usecases/pipeline"
@@ -39,6 +40,7 @@ type route struct {
 	tracker ports.IssueTracker // nil without SCM
 	index   *repomap.Cache     // nil without SCM → heuristic signatures
 	checker *dedup.Checker     // nil without SCM → no GitHub dedup
+	ci      *ciwatch.Watcher   // nil when CI watching is off or there is no SCM
 }
 
 type runFunc func(ctx context.Context, r *route, inc domain.Incident, pub pipeline.Publish) (pipeline.Result, error)
@@ -226,6 +228,15 @@ func (d *dispatcher) process(ctx context.Context, r *route, inc domain.Incident)
 		}
 		if err := d.store.RecordItem(writeCtx, inc.Repo, inc.Signature, *ref); err != nil {
 			log.Warn("record item", "err", err)
+		}
+	}
+	if res.PR != nil && r.ci != nil && res.PR.HeadSHA != "" {
+		watch := domain.CIWatch{
+			Repo: inc.Repo, PRNumber: res.PR.Number, Signature: inc.Signature, Branch: pub.Branch,
+			LastSHA: res.PR.HeadSHA, State: domain.WatchWatching, StartedAt: now, HeadSince: now,
+		}
+		if _, err := d.store.CreateWatchIfAbsent(writeCtx, watch); err != nil {
+			log.Warn("create CI watch", "err", err)
 		}
 	}
 	if r.checker == nil {

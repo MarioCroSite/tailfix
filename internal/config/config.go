@@ -22,6 +22,16 @@ type Config struct {
 	Pipeline   PipelineConfig    `yaml:"pipeline"`
 	Resilience resilience.Config `yaml:"resilience"`
 	State      StateConfig       `yaml:"state"`
+	CI         CIConfig          `yaml:"ci"`
+}
+
+// CIConfig controls watching GitHub CI on tailfix's draft PRs.
+type CIConfig struct {
+	Enabled      bool          `yaml:"enabled"`
+	PollInterval time.Duration `yaml:"poll_interval"`
+	StartTimeout time.Duration `yaml:"start_timeout"` // no check run by then → comment and stop
+	MaxWatch     time.Duration `yaml:"max_watch"`     // a watch never runs longer
+	MaxAttempts  int           `yaml:"max_attempts"`  // CI fix commits per PR
 }
 
 // StateConfig selects where tailfix keeps its own state (e.g. the Loki cursor).
@@ -265,6 +275,18 @@ func (c *Config) Validate() error {
 	default:
 		return fmt.Errorf("state.kind %q is not one of memory, postgres", c.State.Kind)
 	}
+	// A zero CI block only occurs on a hand-built Config; Load always sets defaults.
+	if c.CI != (CIConfig{}) {
+		if c.CI.MaxAttempts < 1 {
+			return fmt.Errorf("ci.max_attempts must be at least 1, got %d", c.CI.MaxAttempts)
+		}
+		if c.CI.PollInterval <= 0 {
+			return fmt.Errorf("ci.poll_interval must be positive")
+		}
+		if c.CI.MaxWatch < c.CI.StartTimeout {
+			return fmt.Errorf("ci.max_watch (%s) must not be shorter than ci.start_timeout (%s)", c.CI.MaxWatch, c.CI.StartTimeout)
+		}
+	}
 	if c.Detect.MinOccurrences < 1 {
 		return fmt.Errorf("detect.min_occurrences must be at least 1, got %d", c.Detect.MinOccurrences)
 	}
@@ -297,6 +319,13 @@ func defaults() Config {
 			PageLimit:    1000,
 		},
 		State: StateConfig{Kind: "memory"},
+		CI: CIConfig{
+			Enabled:      true,
+			PollInterval: time.Minute,
+			StartTimeout: 30 * time.Minute,
+			MaxWatch:     6 * time.Hour,
+			MaxAttempts:  3,
+		},
 		SCM: SCMConfig{
 			BranchTemplate: "{prefix}/{team}-{signature}-{slug}",
 			BranchPrefix:   "bug",

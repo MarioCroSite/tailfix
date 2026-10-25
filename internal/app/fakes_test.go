@@ -114,9 +114,16 @@ func (f *fakeAnthropic) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		input = map[string]any{"actionable": !f.notActionable, "severity": "high", "summary": "NPE in UserService"}
 	case "Analysis":
 		input = map[string]any{"root_cause": "value may be null", "affected_files": []string{}, "plan": "guard against null"}
+	case "CIClassification":
+		input = map[string]any{"caused_by_change": true, "cause": "UserServiceTest expects unknown for null"}
+	case "CISuggestion":
+		input = map[string]any{"suggestion": "Decide what name() should return for a missing user."}
 	case "Patch":
 		var reply patchReply
 		switch {
+		case strings.Contains(string(raw), "Your earlier pull request broke CI"):
+			reply = editsReply("return user == null ? null : user.getName();", "return user == null ? \"unknown\" : user.getName();")
+			reply.input["pr_title"] = "return unknown for a null user"
 		case len(f.patches) > 0:
 			reply = f.patches[min(n, len(f.patches)-1)]
 		case strings.Contains(string(raw), e2eOrderPath):
@@ -139,14 +146,15 @@ func (f *fakeAnthropic) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // ghItem is a PR or issue held by fakeGitHub.
 type ghItem struct {
-	number int
-	isPR   bool
-	head   string
-	title  string
-	body   string
-	labels []string
-	open   bool
-	merged bool
+	number  int
+	isPR    bool
+	head    string
+	headSHA string
+	title   string
+	body    string
+	labels  []string
+	open    bool
+	merged  bool
 }
 
 // fakeGitHub keeps PR, issue, label and ref state for the REST calls tailfix makes.
@@ -156,15 +164,27 @@ type fakeGitHub struct {
 	tree        []map[string]any
 	items       []*ghItem
 	labels      map[string]bool
-	refs        map[string]bool
+	refs        map[string]string // branch → sha
 	prOpened    chan struct{}
 	issueOpened chan struct{}
+
+	trees      map[string]map[string]string // tree sha → path → content
+	commitTree map[string]string            // commit sha → tree sha
+	nextSHA    int
+	checkRuns  map[string][]any // commit sha → check runs JSON
+	jobLogs    map[string]string
+	comments   []string
+	ciPushes   []string // commit messages pushed onto an existing branch
+	reruns     int
+	commitMsgs map[string]string
 }
 
 func newFakeGitHub() *fakeGitHub {
 	return &fakeGitHub{
-		labels: map[string]bool{}, refs: map[string]bool{},
+		labels: map[string]bool{}, refs: map[string]string{},
 		prOpened: make(chan struct{}, 10), issueOpened: make(chan struct{}, 10),
+		trees: map[string]map[string]string{"base-tree": e2eFiles}, commitTree: map[string]string{"base-sha": "base-tree"},
+		checkRuns: map[string][]any{}, jobLogs: map[string]string{}, commitMsgs: map[string]string{},
 	}
 }
 
@@ -204,6 +224,38 @@ func (f *fakeGitHub) markMerged(number int) {
 	}
 }
 
+// setChecks scripts the check runs reported for a commit.
+func (f *fakeGitHub) setChecks(sha string, runs ...any) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.checkRuns[sha] = runs
+}
+
+func actionsRun(id int, conclusion string) map[string]any {
+	return map[string]any{"id": id, "name": "build / test", "status": "completed", "conclusion": conclusion,
+		"app": map[string]any{"slug": "github-actions"}, "details_url": "https://github.com/o/r/actions/runs/7/job/" + strconv.Itoa(id)}
+}
+
+func (f *fakeGitHub) ciState() (comments, pushes []string, bodies []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, it := range f.items {
+		if it.isPR {
+			bodies = append(bodies, it.body)
+		}
+	}
+	return append([]string(nil), f.comments...), append([]string(nil), f.ciPushes...), bodies
+}
+
+func (f *fakeGitHub) fileAt(ref, path string) (string, bool) {
+	files := e2eFiles
+	if tree, ok := f.commitTree[ref]; ok {
+		files = f.trees[tree]
+	}
+	c, ok := files[path]
+	return c, ok
+}
+
 func (f *fakeGitHub) itemJSON(it *ghItem) map[string]any {
 	labels := []any{}
 	for _, l := range it.labels {
@@ -216,6 +268,8 @@ func (f *fakeGitHub) itemJSON(it *ghItem) map[string]any {
 	out := map[string]any{
 		"number": it.number, "html_url": "https://github.com/o/r/" + strconv.Itoa(it.number),
 		"body": it.body, "state": state, "labels": labels, "created_at": "2026-10-25T10:00:00Z",
+		"draft": it.open && it.isPR, "merged": it.merged,
+		"head": map[string]any{"sha": it.headSHA}, "base": map[string]any{"ref": "main"},
 	}
 	if it.isPR {
 		pr := map[string]any{"merged_at": nil}
@@ -248,7 +302,7 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	get, post := r.Method == http.MethodGet, r.Method == http.MethodPost
 	switch {
 	case get && strings.HasPrefix(path, "/contents/"):
-		content, ok := e2eFiles[strings.TrimPrefix(path, "/contents/")]
+		content, ok := f.fileAt(r.URL.Query().Get("ref"), strings.TrimPrefix(path, "/contents/"))
 		if !ok {
 			w.WriteHeader(http.StatusNotFound)
 			return
@@ -262,29 +316,101 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		enc.Encode(map[string]any{"tree": tree, "truncated": false}) //nolint:errcheck
 	case get && path == "/git/ref/heads/main":
 		enc.Encode(map[string]any{"object": map[string]string{"sha": "base-sha"}}) //nolint:errcheck
-	case get && path == "/git/commits/base-sha":
-		enc.Encode(map[string]any{"tree": map[string]string{"sha": "base-tree"}}) //nolint:errcheck
+	case get && strings.HasPrefix(path, "/git/commits/"):
+		tree, ok := f.commitTree[strings.TrimPrefix(path, "/git/commits/")]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		enc.Encode(map[string]any{"tree": map[string]string{"sha": tree}}) //nolint:errcheck
+	case get && strings.HasPrefix(path, "/git/ref/heads/") && path != "/git/ref/heads/main":
+		sha, ok := f.refs[strings.TrimPrefix(path, "/git/ref/heads/")]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		enc.Encode(map[string]any{"object": map[string]string{"sha": sha}}) //nolint:errcheck
 	case post && path == "/git/trees":
 		f.treeCalls++
-		for _, e := range body["tree"].([]any) {
-			f.tree = append(f.tree, e.(map[string]any))
+		files := map[string]string{}
+		for p, c := range f.trees[body["base_tree"].(string)] {
+			files[p] = c
 		}
+		for _, e := range body["tree"].([]any) {
+			entry := e.(map[string]any)
+			f.tree = append(f.tree, entry)
+			files[entry["path"].(string)] = entry["content"].(string)
+		}
+		f.nextSHA++
+		sha := "t" + strconv.Itoa(f.nextSHA)
+		f.trees[sha] = files
 		w.WriteHeader(http.StatusCreated)
-		enc.Encode(map[string]any{"sha": "new-tree"}) //nolint:errcheck
+		enc.Encode(map[string]any{"sha": sha}) //nolint:errcheck
 	case post && path == "/git/commits":
+		f.nextSHA++
+		sha := "c" + strconv.Itoa(f.nextSHA)
+		f.commitTree[sha] = body["tree"].(string)
+		f.commitMsgs[sha] = body["message"].(string)
 		w.WriteHeader(http.StatusCreated)
-		enc.Encode(map[string]any{"sha": "new-commit"}) //nolint:errcheck
+		enc.Encode(map[string]any{"sha": sha}) //nolint:errcheck
 	case post && path == "/git/refs":
-		ref := body["ref"].(string)
-		if f.refs[ref] {
+		ref := strings.TrimPrefix(body["ref"].(string), "refs/heads/")
+		if _, exists := f.refs[ref]; exists {
 			w.WriteHeader(http.StatusUnprocessableEntity)
 			enc.Encode(map[string]any{}) //nolint:errcheck
 			return
 		}
-		f.refs[ref] = true
+		f.refs[ref] = body["sha"].(string)
 		w.WriteHeader(http.StatusCreated)
 		enc.Encode(map[string]any{}) //nolint:errcheck
 	case r.Method == http.MethodPatch && strings.HasPrefix(path, "/git/refs/heads/"):
+		branch := strings.TrimPrefix(path, "/git/refs/heads/")
+		sha := body["sha"].(string)
+		f.refs[branch] = sha
+		if force, _ := body["force"].(bool); !force {
+			f.ciPushes = append(f.ciPushes, f.commitMsgs[sha])
+		}
+		for _, it := range f.items {
+			if it.isPR && it.head == branch {
+				it.headSHA = sha
+			}
+		}
+		enc.Encode(map[string]any{}) //nolint:errcheck
+	case get && strings.HasSuffix(path, "/check-runs"):
+		sha := strings.TrimSuffix(strings.TrimPrefix(path, "/commits/"), "/check-runs")
+		runs := f.checkRuns[sha]
+		enc.Encode(map[string]any{"total_count": len(runs), "check_runs": append([]any{}, runs...)}) //nolint:errcheck
+	case get && strings.HasPrefix(path, "/commits/") && strings.HasSuffix(path, "/status"):
+		enc.Encode(map[string]any{"state": "success", "statuses": []any{}}) //nolint:errcheck
+	case get && strings.HasPrefix(path, "/actions/jobs/"):
+		id := strings.TrimSuffix(strings.TrimPrefix(path, "/actions/jobs/"), "/logs")
+		w.Header().Set("Content-Type", "text/plain")
+		w.Write([]byte(f.jobLogs[id])) //nolint:errcheck
+	case post && strings.HasPrefix(path, "/actions/runs/"):
+		f.reruns++
+		w.WriteHeader(http.StatusCreated)
+	case get && strings.HasPrefix(path, "/pulls/") && strings.HasSuffix(path, "/files"):
+		enc.Encode([]any{map[string]any{"filename": e2eFilePath, "patch": "-    return user.getName();\n+    return user == null ? null : user.getName();"}}) //nolint:errcheck
+	case get && strings.HasPrefix(path, "/pulls/"):
+		n, _ := strconv.Atoi(strings.TrimPrefix(path, "/pulls/"))
+		for _, it := range f.items {
+			if it.isPR && it.number == n {
+				enc.Encode(f.itemJSON(it)) //nolint:errcheck
+				return
+			}
+		}
+		w.WriteHeader(http.StatusNotFound)
+	case r.Method == http.MethodPatch && strings.HasPrefix(path, "/pulls/"):
+		n, _ := strconv.Atoi(strings.TrimPrefix(path, "/pulls/"))
+		for _, it := range f.items {
+			if it.number == n {
+				it.body = body["body"].(string)
+			}
+		}
+		enc.Encode(map[string]any{}) //nolint:errcheck
+	case post && strings.HasPrefix(path, "/issues/") && strings.HasSuffix(path, "/comments"):
+		f.comments = append(f.comments, body["body"].(string))
+		w.WriteHeader(http.StatusCreated)
 		enc.Encode(map[string]any{}) //nolint:errcheck
 	case get && path == "/pulls":
 		head := strings.TrimPrefix(r.URL.Query().Get("head"), "o:")
@@ -296,7 +422,8 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		enc.Encode(out) //nolint:errcheck
 	case post && path == "/pulls":
-		it := &ghItem{number: len(f.items) + 1, isPR: true, head: body["head"].(string), title: body["title"].(string),
+		head := body["head"].(string)
+		it := &ghItem{number: len(f.items) + 1, isPR: true, head: head, headSHA: f.refs[head], title: body["title"].(string),
 			body: body["body"].(string), open: true}
 		f.items = append(f.items, it)
 		w.WriteHeader(http.StatusCreated)

@@ -6,6 +6,7 @@ package postgres
 import (
 	"context"
 	"embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -303,4 +304,92 @@ func (s *Store) TryLockSignature(ctx context.Context, repo, sig string) (func(),
 	}
 	l := &sourceLock{conn: conn, key: key}
 	return l.Release, true, nil
+}
+
+const watchColumns = `repo, pr_number, signature, branch, last_sha, attempts, rerun_done, state, started_at, checked_at, history, head_since`
+
+func watchArgs(w domain.CIWatch) ([]any, error) {
+	history, err := json.Marshal(w.History)
+	if err != nil {
+		return nil, fmt.Errorf("postgres: encode watch history: %w", err)
+	}
+	return []any{w.Repo, w.PRNumber, w.Signature, w.Branch, w.LastSHA, w.Attempts, w.RerunDone, w.State, w.StartedAt,
+		nullTime(w.CheckedAt), history, nullTime(w.HeadSince)}, nil
+}
+
+// nullTime stores an unset time as NULL.
+func nullTime(t time.Time) any {
+	if t.IsZero() {
+		return nil
+	}
+	return t
+}
+
+func (s *Store) CreateWatchIfAbsent(ctx context.Context, w domain.CIWatch) (bool, error) {
+	args, err := watchArgs(w)
+	if err != nil {
+		return false, err
+	}
+	tag, err := s.pool.Exec(ctx, `INSERT INTO ci_watches (`+watchColumns+`)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) ON CONFLICT (repo, pr_number) DO NOTHING`, args...)
+	if err != nil {
+		return false, fmt.Errorf("postgres: create watch: %w", err)
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+func (s *Store) SaveWatch(ctx context.Context, w domain.CIWatch) error {
+	args, err := watchArgs(w)
+	if err != nil {
+		return err
+	}
+	_, err = s.pool.Exec(ctx, `INSERT INTO ci_watches (`+watchColumns+`)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+		ON CONFLICT (repo, pr_number) DO UPDATE SET signature = EXCLUDED.signature, branch = EXCLUDED.branch,
+			last_sha = EXCLUDED.last_sha, attempts = EXCLUDED.attempts, rerun_done = EXCLUDED.rerun_done,
+			state = EXCLUDED.state, started_at = EXCLUDED.started_at, checked_at = EXCLUDED.checked_at,
+			history = EXCLUDED.history, head_since = EXCLUDED.head_since`, args...)
+	if err != nil {
+		return fmt.Errorf("postgres: save watch: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) Watches(ctx context.Context, state string) ([]domain.CIWatch, error) {
+	rows, err := s.pool.Query(ctx, `SELECT `+watchColumns+` FROM ci_watches WHERE state = $1 ORDER BY repo, pr_number`, state)
+	if err != nil {
+		return nil, fmt.Errorf("postgres: watches: %w", err)
+	}
+	defer rows.Close()
+	var out []domain.CIWatch
+	for rows.Next() {
+		var w domain.CIWatch
+		var checked, headSince *time.Time
+		var history []byte
+		if err := rows.Scan(&w.Repo, &w.PRNumber, &w.Signature, &w.Branch, &w.LastSHA, &w.Attempts, &w.RerunDone,
+			&w.State, &w.StartedAt, &checked, &history, &headSince); err != nil {
+			return nil, fmt.Errorf("postgres: watches: %w", err)
+		}
+		if checked != nil {
+			w.CheckedAt = *checked
+		}
+		if headSince != nil {
+			w.HeadSince = *headSince
+		}
+		if err := json.Unmarshal(history, &w.History); err != nil {
+			return nil, fmt.Errorf("postgres: decode watch history: %w", err)
+		}
+		out = append(out, w)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("postgres: watches: %w", err)
+	}
+	return out, nil
+}
+
+func (s *Store) PruneWatches(ctx context.Context, before time.Time) error {
+	if _, err := s.pool.Exec(ctx, `DELETE FROM ci_watches WHERE state <> $1 AND checked_at < $2`, domain.WatchWatching, before); err != nil {
+		return fmt.Errorf("postgres: prune watches: %w", err)
+	}
+	return nil
 }

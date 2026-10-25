@@ -22,6 +22,8 @@ Loki error burst → sanitize → detect → triage → analyse → remediate �
 | **Per-signature detection** | One incident per distinct error once it reaches `min_occurrences` within `window` (default: the first occurrence), after gathering more events for `collect_for` |
 | **PR deduplication** | GitHub is the source of truth: an open PR or issue for the signature means skip; after a merge or close the next occurrence opens a new PR that links to the previous one; the `tailfix:ignore` label silences an error |
 | **Issues for non-code problems** | When the analysis concludes the error is not fixable in code (or no valid fix is found), tailfix opens a GitHub issue with the root cause and suggested action instead of a PR |
+| **CI feedback loop** | tailfix watches GitHub CI on its own draft PRs: a failure it caused gets up to 3 follow-up commits, a failure it did not cause gets one re-run, and the outcome lands in the PR description or a comment. It stops the moment a human takes the PR out of draft or pushes to it |
+| **Tests stay untouched** | Existing test code is never modified or deleted; tailfix may only add a test for the case it fixes, as whole new lines in an existing test file |
 | **Readable branches** | Configurable per team: `bug/PAY-3f9a1c-nullpointer-findbyuser`; PR titles start with `[PAY-3f9a1c]` |
 | **Concurrent ingest workers** | Each `targets:` entry with a `loki_query` gets its own goroutine + detector — multiple repos are monitored fully in parallel |
 | **Bounded pipeline concurrency** | Up to 5 LLM+GitHub pipelines run simultaneously; a channel semaphore prevents unbounded goroutine growth |
@@ -264,6 +266,14 @@ pipeline:
   timeout: 10m            # deadline for one incident run, also bounds shutdown drain (default: 10m)
   remediation_attempts: 2 # remediation calls per incident, >= 1 (default: 2)
 
+# ── CI feedback loop (GitHub Actions on tailfix's draft PRs) ──────────────────
+ci:
+  enabled: true           # default: true (needs scm.kind github)
+  poll_interval: 1m       # how often each watched PR is checked (default: 1m)
+  start_timeout: 30m      # no CI check by then → comment and stop (default: 30m)
+  max_watch: 6h           # a watch never runs longer; raise it for slow CI (default: 6h)
+  max_attempts: 3         # CI fix commits per PR (default: 3)
+
 # ── Resilience (enabled by default; any field can be overridden) ──────────────
 resilience:
   retry:
@@ -332,7 +342,7 @@ Unknown keys in `config.yaml` are rejected at startup, so typos and removed opti
 | Variable | Required | Description |
 |---|---|---|
 | `TAILFIX_ANTHROPIC_API_KEY` | when `llm.kind: anthropic` | Anthropic API key |
-| `TAILFIX_GITHUB_TOKEN` | when `scm.kind: github` or `targets:` is set | GitHub fine-grained token with **Contents, Pull requests and Issues** read & write on the target repos (organisations may require admin approval) |
+| `TAILFIX_GITHUB_TOKEN` | when `scm.kind: github` or `targets:` is set | GitHub fine-grained token on the target repos with **Contents, Pull requests and Issues: read & write**, **Checks: read**, **Commit statuses: read** and **Actions: read & write** (the last three for the CI feedback loop; organisations may require admin approval) |
 | `TAILFIX_LOKI_PASSWORD` | when a Loki auth block has `kind: basic` | Loki password (Grafana Cloud: an access-policy token); `secret_env` picks another variable name |
 | `TAILFIX_LOKI_TOKEN` | when a Loki auth block has `kind: bearer` | Loki bearer token; `secret_env` picks another variable name |
 | `TAILFIX_DATABASE_URL` | when `state.kind: postgres` | PostgreSQL connection URL, e.g. `postgres://tailfix:…@db:5432/tailfix?sslmode=require` |
@@ -369,7 +379,7 @@ volumeMounts:
 
 tailfix keeps its own state in a `ports.StateStore`. GitHub remains the source of truth for anything about PRs; the store holds only what tailfix produces itself.
 
-- **What is stored:** the Loki cursor per source (`ingest_cursors`), the PR/issue numbers per signature (`signature_items`), transient-failure backoffs (`signature_backoff`) and occurrence counts kept for 30 days (`signature_occurrences`). Schema migrations are embedded in the binary and applied on startup.
+- **What is stored:** the Loki cursor per source (`ingest_cursors`), the PR/issue numbers per signature (`signature_items`), transient-failure backoffs (`signature_backoff`) and occurrence counts kept for 30 days (`signature_occurrences`), and one row per watched draft PR (`ci_watches`: branch, tailfix's last commit, attempts, state, attempt history; finished watches are kept 30 days). CI logs are never stored. Schema migrations are embedded in the binary and applied on startup.
 - **`state.kind: memory`** (default) — nothing survives a restart; tailfix starts reading from "now" each time.
 - **`state.kind: postgres`** — set `TAILFIX_DATABASE_URL` (or `_FILE`). After a restart tailfix resumes from the stored cursor (at most `ingest.max_catchup` back), so errors logged while it was down are still processed. If the database is unset or unreachable at startup, tailfix exits with an error; if a cursor write fails later, it keeps reading with the in-memory cursor and logs the error.
 - **Multiple instances** — each Loki source is owned through a PostgreSQL advisory lock. A second instance with the same config waits and takes over when the first stops or loses its database connection.
@@ -435,6 +445,28 @@ Frames under `node_modules`, `vendor`, `site-packages`, `.venv`, `/usr/local/go/
 
 ---
 
+## CI feedback loop
+
+When tailfix opens a draft PR it starts a **watch** and checks the PR about once a minute (GitHub API only, with `ETag` requests that do not count against the rate limit):
+
+```
+watching ──(all checks green)──────────────► passed      PR description gains "## CI fixes by tailfix"
+   ├──(no check within 30 min)──────────────► gave_up    comment: CI did not start (workflows that skip drafts)
+   ├──(not draft / closed / merged / human push)──► stopped (nothing written)
+   ├──(failure not caused by tailfix)
+   │      ├─ first time for this commit → re-run the failed jobs
+   │      └─ again                      → gave_up (comment)
+   └──(failure caused by tailfix)
+          ├─ fewer than 3 fixes → read the job log, fix, push "fix(ci): tailfix attempt n/3 — …"
+          └─ 3 fixes used       → gave_up (comment: what failed, what was tried, what is left)
+```
+
+- **Is it tailfix's fault?** A check that also fails on the base branch, a cancelled/timed-out job or an infrastructure signal in the log (runner lost, network/registry timeout, disk full, OOM) is not; everything else is classified by the LLM from the log excerpt and the PR diff. When an existing test fails because it asserts the old behaviour, tailfix does not touch it — the comment names the test for a human.
+- **Both check runs and legacy commit statuses** count; tailfix never declares success while any check is red.
+- **CI that takes longer** than ~30 minutes per run may need a larger `ci.max_watch` (worst case ≈ first run + re-run + 3 × (fix run + re-run)).
+
+---
+
 ## Deduplication
 
 tailfix keeps no list of "known errors" of its own: every PR and issue it opens carries the `tailfix` label and a hidden `<!-- tailfix:signature=<16 hex> -->` marker, and the state store remembers the item numbers per signature. Before acting on an error, tailfix looks at that signature's items on GitHub:
@@ -472,11 +504,13 @@ Covered keys: `password`, `passwd`, `pwd`, `token`, `api_key`, `apikey`, `secret
 
 - the service name,
 - `Incident.Pattern` — first line of the most recent error-level message, ≤ 120 chars, after redaction,
-- `Incident.Summary` — e.g. `"12 events in api-gateway (75% errors)"`,
-- the error rate and event count,
+- `Incident.Summary` — e.g. `"12 occurrences of NullPointerException in api-gateway"`,
+- the error type, occurrence count and event count,
 - **the contents of source files** fetched from the repository (stack-trace files and files named by the analysis).
 
 Raw log bodies and stack traces are not sent; stack traces are only parsed locally to find file paths.
+
+For the CI feedback loop the LLM additionally receives the PR's diff, the files involved read from the PR branch, and an **excerpt of the failed job's log** (ANSI codes and timestamps stripped, at most 300 lines / 32 KB around the first failure, redacted like Loki messages). Polling CI never calls the LLM.
 
 ---
 
@@ -488,6 +522,8 @@ The LLM proposes edits; Go code decides what reaches GitHub. The model has no to
 - **Forbidden paths** — `.github/**`, `.git/**`, absolute paths, and any path containing `..` are always rejected.
 - **No new files** — every edit must target an existing file that was given to the model as context.
 - **Draft PRs** — every PR is a draft and needs human review before merging.
+- **Existing tests are never changed** — in a test file (`src/test/`, `*Test.java`, `*.spec.ts`, `test_*.py`, `*_test.go`, …) an edit may only insert whole new lines before or after existing code, and never `@Disabled`, `.skip(`, `t.Skip`, `pytest.mark.skip` and similar. Commenting out, wrapping or editing an assertion is rejected.
+- **Hands off once a human steps in** — CI follow-up commits are pushed without force and only while the PR is a draft whose head is tailfix's own last commit.
 
 ---
 
@@ -635,4 +671,5 @@ tailfix/
 
 - **Phase 8 — reliable ingest (delivered):** paginated, lossless Loki polling with lookback for late entries, Loki auth (`none` / `basic` / `bearer`, tenant), multiline stack-trace reassembly, format-agnostic level detection, PostgreSQL state store with a persistent cursor and standby instances, and `_FILE` secrets.
 - **Phase 9 — error signatures and PR dedup (delivered):** stack-trace parsing for Java, Kotlin, TypeScript, Python and Go mapped onto the repository tree; error signatures; per-signature detection; GitHub-based dedup with `tailfix:ignore`; issues when an error is not fixable in code; configurable branch names; restart-safe PR creation.
-- **Phase 10 — CI feedback loop:** watch CI on the draft PR via the GitHub Checks API; when CI fails, feed the failure back to the LLM and push a follow-up commit (bounded attempts), or comment on the PR when giving up.
+- **Phase 10 — CI feedback loop (delivered):** watch GitHub CI on draft PRs, fix failures tailfix caused (≤ 3 commits, existing tests untouched), re-run once for failures it did not cause, report in the description or a comment.
+- **Next:** webhooks instead of polling (faster reaction, fewer API calls), CI systems beyond GitHub Actions, a GitHub App identity (`tailfix[bot]`).

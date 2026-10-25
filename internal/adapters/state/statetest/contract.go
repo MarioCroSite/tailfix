@@ -143,6 +143,100 @@ func Run(t *testing.T, newStore func(t *testing.T) ports.StateStore) {
 		release3()
 	})
 
+	watch := func(repo string) domain.CIWatch {
+		started := time.Date(2026, 10, 25, 21, 5, 2, 123456000, time.UTC)
+		return domain.CIWatch{
+			Repo: repo, PRNumber: 57, Signature: "3f9a1c7d20be4e81", Branch: "bug/PAY-3f9a1c-x-2",
+			LastSHA: "e4d91a0", Attempts: 1, RerunDone: true, State: domain.WatchWatching,
+			StartedAt: started, HeadSince: started.Add(7 * time.Minute), CheckedAt: started.Add(14 * time.Minute),
+			History: []domain.CIAttempt{
+				{Attempt: 1, At: started.Add(6 * time.Minute), FailedCheck: "build / test", Cause: "c1", Change: "ch1", Commit: "e4d91a0"},
+				{Attempt: 2, At: started.Add(9 * time.Minute), FailedCheck: "lint", Cause: "c2", Change: "ch2", Commit: "f00"},
+			},
+		}
+	}
+	findWatch := func(t *testing.T, s ports.StateStore, state, repo string) (domain.CIWatch, bool) {
+		t.Helper()
+		ws, err := s.Watches(ctx, state)
+		require.NoError(t, err)
+		for _, w := range ws {
+			if w.Repo == repo {
+				return w, true
+			}
+		}
+		return domain.CIWatch{}, false
+	}
+	assertSameWatch := func(t *testing.T, want, got domain.CIWatch) {
+		t.Helper()
+		assert.WithinDuration(t, want.StartedAt, got.StartedAt, time.Millisecond)
+		assert.WithinDuration(t, want.CheckedAt, got.CheckedAt, time.Millisecond)
+		assert.WithinDuration(t, want.HeadSince, got.HeadSince, time.Millisecond)
+		require.Len(t, got.History, len(want.History))
+		for i := range want.History {
+			assert.WithinDuration(t, want.History[i].At, got.History[i].At, time.Millisecond)
+			got.History[i].At = want.History[i].At
+		}
+		got.StartedAt, got.CheckedAt, got.HeadSince = want.StartedAt, want.CheckedAt, want.HeadSince
+		assert.Equal(t, want, got)
+	}
+
+	t.Run("WatchRoundTrip", func(t *testing.T) {
+		s := newStore(t)
+		w := watch(source(t))
+		created, err := s.CreateWatchIfAbsent(ctx, w)
+		require.NoError(t, err)
+		assert.True(t, created)
+		got, ok := findWatch(t, s, domain.WatchWatching, w.Repo)
+		require.True(t, ok)
+		assertSameWatch(t, w, got)
+	})
+
+	t.Run("CreateIfAbsentKeepsExisting", func(t *testing.T) {
+		s := newStore(t)
+		w := watch(source(t))
+		_, err := s.CreateWatchIfAbsent(ctx, w)
+		require.NoError(t, err)
+		other := w
+		other.LastSHA, other.Attempts, other.History = "zzz", 0, nil
+		created, err := s.CreateWatchIfAbsent(ctx, other)
+		require.NoError(t, err)
+		assert.False(t, created)
+		got, _ := findWatch(t, s, domain.WatchWatching, w.Repo)
+		assert.Equal(t, "e4d91a0", got.LastSHA)
+		assert.Len(t, got.History, 2)
+	})
+
+	t.Run("SaveWatchUpdates", func(t *testing.T) {
+		s := newStore(t)
+		w := watch(source(t))
+		_, err := s.CreateWatchIfAbsent(ctx, w)
+		require.NoError(t, err)
+		w.Attempts, w.State = 3, domain.WatchGaveUp
+		w.History = append(w.History, domain.CIAttempt{Attempt: 3, At: w.StartedAt, Cause: "c3"})
+		require.NoError(t, s.SaveWatch(ctx, w))
+		_, stillWatching := findWatch(t, s, domain.WatchWatching, w.Repo)
+		assert.False(t, stillWatching)
+		got, ok := findWatch(t, s, domain.WatchGaveUp, w.Repo)
+		require.True(t, ok)
+		assert.Equal(t, 3, got.Attempts)
+		assert.Len(t, got.History, 3)
+	})
+
+	t.Run("PruneWatches", func(t *testing.T) {
+		s := newStore(t)
+		old := watch(source(t))
+		old.State, old.CheckedAt = domain.WatchPassed, time.Unix(1000, 0)
+		active := watch(source(t) + "b")
+		active.CheckedAt = time.Unix(1000, 0)
+		require.NoError(t, s.SaveWatch(ctx, old))
+		require.NoError(t, s.SaveWatch(ctx, active))
+		require.NoError(t, s.PruneWatches(ctx, time.Unix(2000, 0)))
+		_, oldLeft := findWatch(t, s, domain.WatchPassed, old.Repo)
+		assert.False(t, oldLeft)
+		_, activeLeft := findWatch(t, s, domain.WatchWatching, active.Repo)
+		assert.True(t, activeLeft, "active watches are never pruned")
+	})
+
 	t.Run("LockAliveWhileHeld", func(t *testing.T) {
 		s := newStore(t)
 		lock, err := s.AcquireSourceLock(ctx, source(t))

@@ -18,6 +18,7 @@ import (
 	"tailfix/internal/ports"
 	"tailfix/internal/repomap"
 	"tailfix/internal/signature"
+	"tailfix/internal/usecases/ciwatch"
 	"tailfix/internal/usecases/dedup"
 	"tailfix/internal/usecases/detect"
 	"tailfix/internal/usecases/pipeline"
@@ -387,4 +388,50 @@ func TestDispatcherBackoffSurvivesShutdownSignal(t *testing.T) {
 	_, found, err := env.store.Backoff(context.Background(), "o/r", userSignature(t).Key)
 	require.NoError(t, err)
 	assert.True(t, found)
+}
+
+func TestDispatcherCreatesWatchForPR(t *testing.T) {
+	env := newDispatchEnv(t)
+	env.d.fallback.ci = ciwatch.NewWatcher(nil, nil, nil, ciwatch.Config{}, nil, nil)
+	env.runner.result = pipeline.Result{PR: &domain.ItemRef{Number: 12, IsPR: true, HeadSHA: "c1"}}
+	env.send(userTrace)
+	env.tick()
+	ws, err := env.store.Watches(context.Background(), domain.WatchWatching)
+	require.NoError(t, err)
+	require.Len(t, ws, 1)
+	assert.Equal(t, 12, ws[0].PRNumber)
+	assert.Equal(t, "c1", ws[0].LastSHA)
+	assert.Equal(t, userSignature(t).Key, ws[0].Signature)
+	assert.True(t, strings.HasPrefix(ws[0].Branch, "bug/TAILFIX-"))
+	assert.Equal(t, env.clock.now(), ws[0].StartedAt)
+}
+
+func TestDispatcherNoWatchForIssueOrWithoutCI(t *testing.T) {
+	env := newDispatchEnv(t)
+	env.d.fallback.ci = ciwatch.NewWatcher(nil, nil, nil, ciwatch.Config{}, nil, nil)
+	env.runner.result = pipeline.Result{Issue: &domain.ItemRef{Number: 13}}
+	env.send(userTrace)
+	env.tick()
+
+	env2 := newDispatchEnv(t)
+	env2.runner.result = pipeline.Result{PR: &domain.ItemRef{Number: 14, IsPR: true, HeadSHA: "c1"}}
+	env2.send(userTrace)
+	env2.tick()
+
+	for _, e := range []*dispatchEnv{env, env2} {
+		ws, err := e.store.Watches(context.Background(), domain.WatchWatching)
+		require.NoError(t, err)
+		assert.Empty(t, ws)
+	}
+}
+
+func TestDispatcherRoutesServiceToItsTarget(t *testing.T) {
+	env := newDispatchEnv(t)
+	own := &route{repo: "acme/payments", target: nopTargetForTest{}}
+	env.d.routes["payments"] = own
+	env.d.byRepo[own.repo] = own
+	env.d.handle(context.Background(), domain.LogEvent{Timestamp: env.clock.now(), Level: "error", Service: "payments", Message: userTrace}, false)
+	env.tick()
+	require.Equal(t, 1, env.runner.count())
+	assert.Equal(t, "acme/payments", env.runner.calls[0].inc.Repo)
 }

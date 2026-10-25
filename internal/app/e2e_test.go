@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http/httptest"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -31,11 +32,16 @@ func startE2E(t *testing.T, patches ...patchReply) *e2eEnv {
 
 func startE2EWith(t *testing.T, llm *fakeAnthropic) *e2eEnv {
 	t.Helper()
+	return startE2EConfig(t, llm, newFakeGitHub(), "ci:\n  enabled: false\n")
+}
+
+// startE2EConfig is startE2EWith with a prepared fake GitHub and extra YAML.
+func startE2EConfig(t *testing.T, llm *fakeAnthropic, gh *fakeGitHub, extraYAML string) *e2eEnv {
+	t.Helper()
 	lokiFake := &fakeLoki{}
 	lokiFake.queue(e2eStackTrace, 5)
 	loki := httptest.NewServer(lokiFake)
 	llmSrv := httptest.NewServer(llm)
-	gh := newFakeGitHub()
 	ghSrv := httptest.NewServer(gh)
 	t.Cleanup(func() { loki.Close(); llmSrv.Close(); ghSrv.Close() })
 
@@ -63,7 +69,7 @@ scm:
 resilience:
   rate_limiter:
     enabled: false
-`, loki.URL, llmSrv.URL, ghSrv.URL))
+`, loki.URL, llmSrv.URL, ghSrv.URL)+extraYAML)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	env := &e2eEnv{loki: lokiFake, llm: llm, github: gh, cancel: cancel, done: make(chan error, 1)}
@@ -218,4 +224,56 @@ func TestE2ENotActionableOpensIssue(t *testing.T) {
 	assert.Regexp(t, markerRe, issues[0].body)
 	_, _, prs := env.github.snapshot()
 	assert.Empty(t, prs)
+}
+
+const ciLog = "Run mvn test\n[ERROR] Tests run: 3, Failures: 1\nFAIL UserServiceTest.name_returnsUnknownForNull\n" +
+	"org.opentest4j.AssertionFailedError: expected: <unknown> but was: <null>\n" +
+	"\tat com.example.UserService.name(UserService.java:3)\n"
+
+const ciYAML = "ci:\n  enabled: true\n  poll_interval: 1s\n"
+
+func TestE2ECIFailureFixedThenPassed(t *testing.T) {
+	gh := newFakeGitHub()
+	// The PR commit is c2 (tree t1, commit c2); the CI fix commit is c4.
+	gh.setChecks("c2", actionsRun(88, "failure"))
+	gh.jobLogs["88"] = ciLog
+	gh.setChecks("c4", actionsRun(89, "success"))
+	env := startE2EConfig(t, &fakeAnthropic{}, gh, ciYAML)
+	env.waitForPR(t)
+
+	require.Eventually(t, func() bool {
+		_, _, bodies := gh.ciState()
+		return len(bodies) == 1 && strings.Contains(bodies[0], "## CI fixes by tailfix")
+	}, 15*time.Second, 100*time.Millisecond)
+	env.stop(t)
+
+	comments, pushes, bodies := gh.ciState()
+	assert.Empty(t, comments)
+	require.Len(t, pushes, 1)
+	assert.True(t, strings.HasPrefix(pushes[0], "fix(ci): tailfix attempt 1/3 — "), pushes[0])
+	assert.Regexp(t, markerRe, bodies[0], "the marker stays last")
+	content, _ := gh.fileAt("c4", e2eFilePath)
+	assert.Contains(t, content, `return user == null ? "unknown" : user.getName();`)
+}
+
+func TestE2ECIGiveUpComments(t *testing.T) {
+	gh := newFakeGitHub()
+	for i := 1; i <= 20; i++ {
+		gh.setChecks("c"+strconv.Itoa(i), actionsRun(88, "failure"))
+	}
+	gh.jobLogs["88"] = ciLog
+	env := startE2EConfig(t, &fakeAnthropic{}, gh, ciYAML)
+	env.waitForPR(t)
+
+	require.Eventually(t, func() bool {
+		comments, _, _ := gh.ciState()
+		return len(comments) == 1
+	}, 20*time.Second, 100*time.Millisecond)
+	settle()
+	env.stop(t)
+
+	comments, pushes, _ := gh.ciState()
+	require.Len(t, comments, 1, "one comment, then tailfix stops")
+	assert.Contains(t, comments[0], "tailfix could not get CI green on this PR")
+	assert.LessOrEqual(t, len(pushes), 3)
 }

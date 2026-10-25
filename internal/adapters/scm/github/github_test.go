@@ -160,7 +160,7 @@ func TestOpenDraftPRSingleAtomicCommit(t *testing.T) {
 	pr, err := newTestOpener(ts.URL).OpenDraftPR(context.Background(),
 		changeSet(map[string]string{"src/A.java": "class A {}", "src/B.java": "class B {}"}))
 	require.NoError(t, err)
-	assert.Equal(t, domain.ItemRef{Number: 42, URL: "https://github.com/o/r/pull/42", IsPR: true}, pr)
+	assert.Equal(t, domain.ItemRef{Number: 42, URL: "https://github.com/o/r/pull/42", IsPR: true, HeadSHA: "new-commit"}, pr)
 
 	require.Len(t, fake.trees, 1)
 	assert.Equal(t, "base-tree", fake.trees[0]["base_tree"])
@@ -436,4 +436,23 @@ func TestOpenDraftPRRejectsNonUTF8Content(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "UTF-8")
 	assert.Empty(t, fake.trees)
+}
+
+func TestOpenDraftPRReturnsHeadSHA(t *testing.T) {
+	fake := &fakeGitHub{labelExists: true}
+	ts := httptest.NewServer(fake)
+	defer ts.Close()
+	pr, err := newTestOpener(ts.URL).OpenDraftPR(context.Background(), changeSet(map[string]string{"a.go": "x"}))
+	require.NoError(t, err)
+	assert.Equal(t, "new-commit", pr.HeadSHA)
+
+	reused := &fakeGitHub{labelExists: true, existingPR: map[string]any{
+		"html_url": "https://github.com/o/r/pull/7", "number": 7,
+		"labels": []any{map[string]any{"name": "tailfix"}}, "head": map[string]any{"sha": "h7"},
+	}}
+	ts2 := httptest.NewServer(reused)
+	defer ts2.Close()
+	pr, err = newTestOpener(ts2.URL).OpenDraftPR(context.Background(), changeSet(map[string]string{"a.go": "x"}))
+	require.NoError(t, err)
+	assert.Equal(t, "h7", pr.HeadSHA)
 }

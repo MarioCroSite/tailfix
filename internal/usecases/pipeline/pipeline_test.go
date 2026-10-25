@@ -449,3 +449,21 @@ func TestLLMErrorReturnsError(t *testing.T) {
 	require.Error(t, err)
 	assert.Empty(t, tr.issues)
 }
+
+func TestPipelineRejectsTestModification(t *testing.T) {
+	const testFile = "src/test/java/AT.java"
+	inc := testIncident(
+		domain.SourceFile{Path: "src/A.java", Content: javaSrc},
+		domain.SourceFile{Path: testFile, Content: "class AT {\n  void a() { assertEquals(1, f()); }\n}\n"},
+	)
+	llm := &scriptedLLM{triage: actionable, analysis: analysisJSON("src/A.java"), patches: []any{
+		patchJSON(edit(testFile, "assertEquals(1, f())", "assertEquals(2, f())")),
+	}}
+	target, _, err := run(t, llm, inc)
+	require.NoError(t, err)
+	assert.Zero(t, target.calls)
+	reqs := llm.patchRequests()
+	require.Len(t, reqs, 2)
+	assert.Contains(t, reqs[1].User, "must not change")
+	assert.Contains(t, reqs[0].System, "Never modify or delete existing test code")
+}

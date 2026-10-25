@@ -36,6 +36,13 @@ scm:
 # state:
 #   kind: memory         # memory | postgres (needs TAILFIX_DATABASE_URL)
 
+# ci:                    # watch CI on tailfix's draft PRs (GitHub Actions)
+#   enabled: true
+#   poll_interval: 1m
+#   start_timeout: 30m    # no check run by then → comment and stop
+#   max_watch: 6h
+#   max_attempts: 3       # CI fix commits per PR
+
 # pipeline:
 #   timeout: 10m
 #   remediation_attempts: 2

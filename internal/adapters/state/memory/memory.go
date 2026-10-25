@@ -21,6 +21,12 @@ type Store struct {
 	backoff     map[sigKey]time.Time
 	occurrences map[sigKey]occurrence
 	sigLocks    map[sigKey]bool
+	watches     map[watchKey]domain.CIWatch
+}
+
+type watchKey struct {
+	repo string
+	pr   int
 }
 
 type sigKey struct{ repo, sig string }
@@ -35,6 +41,7 @@ func New() *Store {
 		cursors: map[string]time.Time{}, locks: map[string]chan struct{}{},
 		items: map[sigKey]map[int]domain.ItemRef{}, backoff: map[sigKey]time.Time{},
 		occurrences: map[sigKey]occurrence{}, sigLocks: map[sigKey]bool{},
+		watches: map[watchKey]domain.CIWatch{},
 	}
 }
 
@@ -158,3 +165,55 @@ type lock struct {
 func (l *lock) Alive(context.Context) error { return nil }
 
 func (l *lock) Release() { l.once.Do(func() { <-l.slot }) }
+
+func cloneWatch(w domain.CIWatch) domain.CIWatch {
+	w.History = append([]domain.CIAttempt(nil), w.History...)
+	return w
+}
+
+func (s *Store) CreateWatchIfAbsent(_ context.Context, w domain.CIWatch) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	k := watchKey{w.Repo, w.PRNumber}
+	if _, ok := s.watches[k]; ok {
+		return false, nil
+	}
+	s.watches[k] = cloneWatch(w)
+	return true, nil
+}
+
+func (s *Store) SaveWatch(_ context.Context, w domain.CIWatch) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.watches[watchKey{w.Repo, w.PRNumber}] = cloneWatch(w)
+	return nil
+}
+
+func (s *Store) Watches(_ context.Context, state string) ([]domain.CIWatch, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []domain.CIWatch
+	for _, w := range s.watches {
+		if w.State == state {
+			out = append(out, cloneWatch(w))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Repo != out[j].Repo {
+			return out[i].Repo < out[j].Repo
+		}
+		return out[i].PRNumber < out[j].PRNumber
+	})
+	return out, nil
+}
+
+func (s *Store) PruneWatches(_ context.Context, before time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for k, w := range s.watches {
+		if w.State != domain.WatchWatching && w.CheckedAt.Before(before) {
+			delete(s.watches, k)
+		}
+	}
+	return nil
+}

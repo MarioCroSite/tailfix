@@ -42,6 +42,9 @@ type PROpener struct {
 
 	labelsMu sync.Mutex
 	labelsOK map[string]bool // labels known to exist in the repo
+
+	etagMu sync.Mutex
+	etags  map[string]cachedResponse // conditional GET cache, see getCached
 }
 
 func New(cfg Config) (*PROpener, error) {
@@ -191,7 +194,7 @@ func (o *PROpener) doOpenDraftPR(ctx context.Context, cs domain.ChangeSet) (doma
 	if err != nil {
 		return domain.ItemRef{}, err
 	}
-	ref2 := domain.ItemRef{Number: pr.Number, URL: pr.HTMLURL, IsPR: true}
+	ref2 := domain.ItemRef{Number: pr.Number, URL: pr.HTMLURL, IsPR: true, HeadSHA: commit.SHA}
 	if status == http.StatusUnprocessableEntity {
 		existing, _, found, findErr := o.findOpenPR(ctx, cs.Branch)
 		if findErr != nil {
@@ -217,6 +220,9 @@ func (o *PROpener) findOpenPR(ctx context.Context, branch string) (domain.ItemRe
 		HTMLURL string      `json:"html_url"`
 		Number  int         `json:"number"`
 		Labels  []labelJSON `json:"labels"`
+		Head    struct {
+			SHA string `json:"sha"`
+		} `json:"head"`
 	}
 	if _, err := o.doJSON(ctx, "list PRs", http.MethodGet, o.repoURL("pulls")+"?"+q.Encode(), nil, &prs, http.StatusOK); err != nil {
 		return domain.ItemRef{}, nil, false, err
@@ -224,7 +230,7 @@ func (o *PROpener) findOpenPR(ctx context.Context, branch string) (domain.ItemRe
 	if len(prs) == 0 {
 		return domain.ItemRef{}, nil, false, nil
 	}
-	return domain.ItemRef{Number: prs[0].Number, URL: prs[0].HTMLURL, IsPR: true}, labelNames(prs[0].Labels), true, nil
+	return domain.ItemRef{Number: prs[0].Number, URL: prs[0].HTMLURL, IsPR: true, HeadSHA: prs[0].Head.SHA}, labelNames(prs[0].Labels), true, nil
 }
 
 type labelJSON struct {
@@ -454,14 +460,14 @@ func (o *PROpener) setHeaders(req *http.Request) {
 func (o *PROpener) FetchFile(ctx context.Context, path string) (string, error) {
 	if o.fetchExecutor != nil {
 		return o.fetchExecutor.Execute(ctx, func(ctx context.Context) (string, error) {
-			return o.doFetchFile(ctx, path)
+			return o.doFetchFile(ctx, path, o.cfg.BaseBranch)
 		})
 	}
-	return o.doFetchFile(ctx, path)
+	return o.doFetchFile(ctx, path, o.cfg.BaseBranch)
 }
 
-func (o *PROpener) doFetchFile(ctx context.Context, path string) (string, error) {
-	u := o.repoURL("contents", path) + "?" + url.Values{"ref": {o.cfg.BaseBranch}}.Encode()
+func (o *PROpener) doFetchFile(ctx context.Context, path, ref string) (string, error) {
+	u := o.repoURL("contents", path) + "?" + url.Values{"ref": {ref}}.Encode()
 	var file struct {
 		Content  string `json:"content"`
 		Encoding string `json:"encoding"`
