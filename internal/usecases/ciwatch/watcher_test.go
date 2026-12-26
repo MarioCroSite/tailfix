@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"tailfix/internal/domain"
+	"tailfix/internal/patch"
 	"tailfix/internal/ports"
 	"tailfix/internal/repomap"
 	"tailfix/internal/resilience"
@@ -507,4 +508,49 @@ func TestProgressResetsFailures(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, got.RerunDone)
 	assert.Zero(t, got.Failures, "a re-run resets the count")
+}
+
+func TestPublishedCITextMentionsNobody(t *testing.T) {
+	host := visitHost(failingChecks())
+	llm := newLLM().on("CIClassification", map[string]any{"caused_by_change": true, "cause": "@Transactional is missing", "test_expects_old_behaviour": "ATest.x"})
+	_, err := visit(t, host, llm, started(), t0)
+	require.NoError(t, err)
+	require.Len(t, host.comments, 1)
+	assert.Contains(t, host.comments[0], "Transactional is missing")
+	assert.NotContains(t, host.comments[0], "@Transactional")
+}
+
+func TestFixSkipsHugeFiles(t *testing.T) {
+	host := fixHost()
+	host.files["src/Big.java"] = strings.Repeat("x", patch.MaxFileBytes+1)
+	llm := newLLM().on("Patch", patchReply("src/A.java", "nope", "x"))
+	_, err := ciwatch.Fix(context.Background(), llm, host, nil, watchFixture(), ours(""),
+		[]ports.PRFile{{Path: "src/A.java"}, {Path: "src/Big.java"}}, 1)
+	require.NoError(t, err)
+	for _, r := range llm.calls("Patch") {
+		assert.Less(t, len(r.User), 10_000)
+	}
+}
+
+// hangingLLM answers only when the visit's time is up.
+type hangingLLM struct{}
+
+func (hangingLLM) Complete(ctx context.Context, _ ports.LLMRequest) (ports.LLMResponse, error) {
+	<-ctx.Done()
+	return ports.LLMResponse{}, ctx.Err()
+}
+
+func TestGivesUpWithACommentWhenTheVisitTimedOut(t *testing.T) {
+	host := visitHost(failingChecks())
+	host.respectCtx = true
+	w := started()
+	w.Failures = 4
+	watcher := ciwatch.NewWatcher(host, hangingLLM{}, nil, ciwatch.Config{MaxAttempts: 3, StartTimeout: time.Hour, MaxWatch: 6 * time.Hour, LLMAttempts: 1, BaseBranch: "main"},
+		func() time.Time { return t0 }, slog.New(slog.DiscardHandler))
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	got, err := watcher.Visit(ctx, w)
+	require.NoError(t, err)
+	assert.Equal(t, domain.WatchGaveUp, got.State)
+	assert.Len(t, host.comments, 1)
 }

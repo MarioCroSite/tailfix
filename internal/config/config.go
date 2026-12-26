@@ -222,6 +222,7 @@ func (c *Config) validateNaming() error {
 type PipelineConfig struct {
 	Timeout             time.Duration `yaml:"timeout"`
 	RemediationAttempts int           `yaml:"remediation_attempts"`
+	MaxRunsPerHour      int           `yaml:"max_runs_per_hour"` // 0 = unlimited
 }
 
 // Load reads a YAML config file, applies defaults, and validates the result.
@@ -305,6 +306,9 @@ func (c *Config) Validate() error {
 	if c.Pipeline.RemediationAttempts < 1 {
 		return fmt.Errorf("pipeline.remediation_attempts must be at least 1, got %d", c.Pipeline.RemediationAttempts)
 	}
+	if c.Pipeline.MaxRunsPerHour < 0 {
+		return fmt.Errorf("pipeline.max_runs_per_hour must be 0 (unlimited) or more, got %d", c.Pipeline.MaxRunsPerHour)
+	}
 	return nil
 }
 
@@ -343,6 +347,7 @@ func defaults() Config {
 		Pipeline: PipelineConfig{
 			Timeout:             15 * time.Minute,
 			RemediationAttempts: 2,
+			MaxRunsPerHour:      10,
 		},
 		Resilience: resilience.DefaultConfig(),
 	}

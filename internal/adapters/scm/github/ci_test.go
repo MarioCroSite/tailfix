@@ -402,3 +402,50 @@ func TestErrorsCarryGitHubMessage(t *testing.T) {
 	_, err := o.PRFiles(context.Background(), 1)
 	assert.ErrorContains(t, err, "403: Resource not accessible")
 }
+
+// GitHub creates the check run of a job with needs: only when the job is ready,
+// so green check runs alone do not mean the workflow is done.
+func TestChecksReportUnfinishedWorkflowRuns(t *testing.T) {
+	green := jsonReply(map[string]any{"total_count": 1, "check_runs": []any{map[string]any{"name": "build", "status": "completed", "conclusion": "success"}}})
+	var query string
+	_, o := newCIServer(t, map[string]http.HandlerFunc{
+		"GET /repos/o/r/commits/h1/check-runs": green,
+		"GET /repos/o/r/commits/h1/status":     jsonReply(map[string]any{"statuses": []any{}}),
+		"GET /repos/o/r/actions/runs": func(w http.ResponseWriter, r *http.Request) {
+			query = r.URL.Query().Get("head_sha")
+			jsonReply(map[string]any{"total_count": 2, "workflow_runs": []any{
+				map[string]any{"id": 7, "name": "ci", "status": "in_progress"},
+				map[string]any{"id": 8, "name": "lint", "status": "completed", "conclusion": "success"},
+			}})(w, r)
+		},
+	})
+	checks, err := o.Checks(context.Background(), "h1")
+	require.NoError(t, err)
+	assert.Equal(t, "h1", query)
+	require.Len(t, checks, 2)
+	assert.Equal(t, ports.CheckResult{Name: "ci"}, checks[1])
+}
+
+func TestChecksWorkWithoutActionsAccess(t *testing.T) {
+	_, o := newCIServer(t, map[string]http.HandlerFunc{
+		"GET /repos/o/r/commits/h1/check-runs": jsonReply(map[string]any{"check_runs": []any{map[string]any{"name": "b", "status": "completed", "conclusion": "success"}}}),
+		"GET /repos/o/r/commits/h1/status":     jsonReply(map[string]any{"statuses": []any{}}),
+		"GET /repos/o/r/actions/runs":          func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusForbidden) },
+	})
+	checks, err := o.Checks(context.Background(), "h1")
+	require.NoError(t, err)
+	assert.Len(t, checks, 1)
+}
+
+func TestChecksDoNotMistakeARateLimitForMissingAccess(t *testing.T) {
+	_, o := newCIServer(t, map[string]http.HandlerFunc{
+		"GET /repos/o/r/commits/h1/check-runs": jsonReply(map[string]any{"check_runs": []any{map[string]any{"name": "b", "status": "completed", "conclusion": "success"}}}),
+		"GET /repos/o/r/commits/h1/status":     jsonReply(map[string]any{"statuses": []any{}}),
+		"GET /repos/o/r/actions/runs": func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+			fmt.Fprint(w, `{"message":"API rate limit exceeded for user ID 1."}`)
+		},
+	})
+	_, err := o.Checks(context.Background(), "h1")
+	assert.Error(t, err, "CI must not be reported as passed")
+}

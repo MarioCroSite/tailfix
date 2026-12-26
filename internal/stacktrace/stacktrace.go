@@ -24,13 +24,15 @@ type Trace struct {
 
 var (
 	goPanicRe   = regexp.MustCompile(`(?m)^panic: (.*)$`)
-	goFuncRe    = regexp.MustCompile(`^([\w./\-*()]+)\((.*)\)$`)
-	goFileRe    = regexp.MustCompile(`^\t(\S+\.go):(\d+)`)
+	goServingRe = regexp.MustCompile(`(?m)\bhttp: panic serving \S+: (.*)$`) // recovered by net/http
+	goFuncRe    = regexp.MustCompile(`^([\w./\-*()\[\]]+)\((.*)\)$`)
+	goBareRe    = regexp.MustCompile(`^([\w./\-*()\[\]]+)$`) // zap prints functions without arguments
+	goFileRe    = regexp.MustCompile(`(?m)^\t(\S+\.go):(\d+)`)
 	pyTraceRe   = regexp.MustCompile(`Traceback \(most recent call last\):`)
 	pyFrameRe   = regexp.MustCompile(`^\s*File "([^"]+)", line (\d+), in (\S+)`)
 	pyErrorRe   = regexp.MustCompile(`^([A-Za-z_][\w.]*)(?::.*)?$`)
 	nodeFrameRe = regexp.MustCompile(`^\s+at (?:async )?(?:(.+?) \()?(\S+?):(\d+):(\d+)\)?$`)
-	nodeErrorRe = regexp.MustCompile(`(?m)^(\w*Error)(?::|$)`)
+	nodeErrorRe = regexp.MustCompile(`(?m)(?:^|\s)(\w*Error)(?::|$)`)
 	jvmFrameRe  = regexp.MustCompile(`^\s*at\s+([\w$.<>]+)\.([\w$<>]+)\(([\w$]+\.(?:java|kt|scala|groovy)):(\d+)\)`)
 	jvmCauseRe  = regexp.MustCompile(`^Caused by: ([\w$.]+)`)
 	jvmErrorRe  = regexp.MustCompile(`\b(?:[a-z_$][\w$]*\.)*([A-Z][\w$]*(?:Exception|Error|Throwable))\b`)
@@ -40,7 +42,7 @@ var (
 // not stack traces yield an empty Trace (possibly with an ErrorType).
 func Parse(message string) Trace {
 	switch {
-	case goPanicRe.MatchString(message):
+	case goPanicRe.MatchString(message), goServingRe.MatchString(message), goFileRe.MatchString(message):
 		return parseGo(message)
 	case pyTraceRe.MatchString(message):
 		return parsePython(message)
@@ -51,11 +53,21 @@ func Parse(message string) Trace {
 	return parseJVM(message)
 }
 
+// parseGo keeps the frames below the last panic call of the first goroutine:
+// those above it belong to the handler that recovered and logged the panic.
 func parseGo(message string) Trace {
-	t := Trace{ErrorType: goErrorType(goPanicRe.FindStringSubmatch(message)[1])}
 	lines := strings.Split(message, "\n")
+	t := Trace{ErrorType: goTraceType(message, lines[0])}
+	var handler []Frame
+	goroutines := 0
 	for i := 0; i+1 < len(lines); i++ {
+		if strings.HasPrefix(lines[i], "goroutine ") {
+			goroutines++
+		}
 		fn := goFuncRe.FindStringSubmatch(lines[i])
+		if fn == nil {
+			fn = goBareRe.FindStringSubmatch(lines[i])
+		}
 		if fn == nil || strings.HasPrefix(lines[i], "created by ") {
 			continue
 		}
@@ -63,18 +75,42 @@ func parseGo(message string) Trace {
 		if file == nil {
 			continue
 		}
-		t.Frames = append(t.Frames, Frame{File: file[1], Function: goFunction(fn[1]), Line: atoi(file[2])})
 		i++
+		if (fn[1] == "panic" || fn[1] == "runtime.gopanic") && goroutines <= 1 {
+			handler = append(handler, t.Frames...)
+			t.Frames = nil
+			continue
+		}
+		if strings.HasPrefix(fn[1], "runtime.") || strings.HasPrefix(fn[1], "runtime/") {
+			continue // never the user's code; with -trimpath the file has no telling prefix
+		}
+		t.Frames = append(t.Frames, Frame{File: file[1], Function: goFunction(fn[1]), Line: atoi(file[2])})
+	}
+	if t.Frames == nil {
+		t.Frames = handler // cut off before the code that panicked
 	}
 	return t
 }
 
+// goTraceType names the panic. A stack logged without one (zap, debug.Stack in
+// an error handler) has no type.
+func goTraceType(message, firstLine string) string {
+	for _, re := range []*regexp.Regexp{goPanicRe, goServingRe} {
+		if m := re.FindStringSubmatch(message); m != nil {
+			return goErrorType(m[1])
+		}
+	}
+	if t := goErrorType(firstLine); t != "panic" || strings.Contains(strings.ToLower(firstLine), "panic") {
+		return t
+	}
+	return ""
+}
+
 func goErrorType(panicMsg string) string {
-	msg := strings.TrimPrefix(panicMsg, "runtime error: ")
 	switch {
-	case strings.Contains(msg, "nil pointer dereference"):
+	case strings.Contains(panicMsg, "nil pointer dereference"):
 		return "nil pointer dereference"
-	case strings.HasPrefix(msg, "index out of range"):
+	case strings.Contains(panicMsg, "index out of range"):
 		return "index out of range"
 	default:
 		return "panic"

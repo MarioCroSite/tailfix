@@ -36,9 +36,10 @@ var (
 	ipRe        = regexp.MustCompile(`\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b`)
 	hexPrefixRe = regexp.MustCompile(`\b0x[0-9a-fA-F]+\b`)
 	hexIDRe     = regexp.MustCompile(`\b[0-9a-fA-F]{6,}\b`)
-	numberRe    = regexp.MustCompile(`\b\d+\b`)
-	nonAlnumRe  = regexp.MustCompile(`[^a-z0-9]+`)
-	digitRe     = regexp.MustCompile(`\d`)
+	// Also numbers with a unit or suffix: 15ms, 2.75s, 1h2m, 1.5GB, 12ab.
+	numberRe   = regexp.MustCompile(`\b\d\w*(?:\.\d\w*)*(?:[µμ]s)?`)
+	nonAlnumRe = regexp.MustCompile(`[^a-z0-9]+`)
+	digitRe    = regexp.MustCompile(`\d`)
 )
 
 var levelWords = map[string]bool{

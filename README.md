@@ -28,6 +28,7 @@ Loki error burst → sanitize → detect → triage → analyse → remediate �
 | **Readable branches** | Configurable per team: `bug/PAY-3f9a1c-nullpointer-findbyuser`; PR titles start with `[PAY-3f9a1c]` |
 | **Concurrent ingest workers** | Each `targets:` entry with a `loki_query` gets its own goroutine + detector — multiple repos are monitored fully in parallel |
 | **Bounded pipeline concurrency** | Up to 5 LLM+GitHub pipelines run simultaneously; a channel semaphore prevents unbounded goroutine growth |
+| **Bounded cost** | At most `pipeline.max_runs_per_hour` incident runs (default 10) and 384 KB of source per prompt; a run that keeps failing is retried ever less often |
 | **Graceful shutdown** | SIGTERM drains in-flight pipelines, each bounded by `pipeline.timeout` (default 15m), before the process exits |
 | **Sensitive-data redaction** | Strips passwords, tokens, API keys, `Authorization` headers, URL credentials and private keys from log messages before detection |
 | **Stacktrace parsing** | Java, Kotlin, TypeScript/JavaScript, Python and Go traces → error type and frames (JVM `Caused by` root cause first), mapped onto the repository tree by longest path-suffix match |
@@ -266,6 +267,7 @@ llm:
 pipeline:
   timeout: 15m            # deadline for one incident run, also bounds shutdown drain (default: 15m)
   remediation_attempts: 2 # remediation calls per incident, >= 1 (default: 2)
+  max_runs_per_hour: 10   # incident runs per hour across all services, 0 = unlimited (default: 10)
 
 # ── CI feedback loop (GitHub Actions on tailfix's draft PRs) ──────────────────
 ci:
@@ -380,7 +382,7 @@ volumeMounts:
 
 tailfix keeps its own state in a `ports.StateStore`. GitHub remains the source of truth for anything about PRs; the store holds only what tailfix produces itself.
 
-- **What is stored:** the Loki cursor per source (`ingest_cursors`), the PR/issue numbers per signature (`signature_items`), transient-failure backoffs (`signature_backoff`) and occurrence counts kept for 30 days (`signature_occurrences`), and one row per watched draft PR (`ci_watches`: branch, tailfix's last commit, attempts, state, attempt history; finished watches are kept 30 days). CI logs are never stored. Schema migrations are embedded in the binary and applied on startup.
+- **What is stored:** the Loki cursor per source (`ingest_cursors`), the PR/issue numbers per signature (`signature_items`), failure backoffs (`signature_backoff`) and occurrence counts kept for 30 days (`signature_occurrences`), and one row per watched draft PR (`ci_watches`: branch, tailfix's last commit, attempts, state, attempt history; finished watches are kept 30 days). CI logs are never stored. Schema migrations are embedded in the binary and applied on startup.
 - **`state.kind: memory`** (default) — nothing survives a restart; tailfix starts reading from "now" each time.
 - **`state.kind: postgres`** — set `TAILFIX_DATABASE_URL` (or `_FILE`). After a restart tailfix resumes from the stored cursor (at most `ingest.max_catchup` back), so errors logged while it was down are still processed. If the database is unset or unreachable at startup, tailfix exits with an error; if a cursor write fails later, it keeps reading with the in-memory cursor and logs the error.
 - **Multiple instances** — each Loki source is owned through a PostgreSQL advisory lock. A second instance with the same config waits and takes over when the first stops or loses its database connection.
@@ -440,7 +442,7 @@ The parser returns the error type and the frames (function, file, line) of a tra
 | Kotlin | `at com.acme.orders.OrderRepo.save(OrderRepo.kt:12)` | `IllegalStateException` | `src/main/kotlin/com/acme/orders/OrderRepo.kt` |
 | TypeScript / Node | `at addItem (/app/src/cart.ts:12:5)` | `TypeError` | `src/cart.ts` |
 | Python | `File "/app/billing/charge.py", line 31, in charge` | `KeyError` | `billing/charge.py` |
-| Go | `main.(*Handler).ServeHTTP(...)` + `/app/internal/http/handler.go:42` | `nil pointer dereference` | `internal/http/handler.go` |
+| Go (crashes, panics recovered by `net/http` or logged with `debug.Stack()`, zap stacks) | `main.(*Handler).ServeHTTP(...)` + `/app/internal/http/handler.go:42` | `nil pointer dereference` | `internal/http/handler.go` |
 
 Frames under `node_modules`, `vendor`, `site-packages`, `.venv`, `/usr/local/go/` and similar are never "your code". A path that matches two repository files equally well is skipped. For repositories too large for one tree listing (GitHub truncates it), a path heuristic is used instead.
 
@@ -463,7 +465,7 @@ watching ──(all checks green)──────────────► p
 ```
 
 - **Is it tailfix's fault?** A check that also fails on the base branch, a cancelled/timed-out job or an infrastructure signal in the log (runner lost, network/registry timeout, disk full, OOM) is not; everything else is classified by the LLM from the log excerpt and the PR diff. When an existing test fails because it asserts the old behaviour, tailfix does not touch it — the comment names the test for a human.
-- **Both check runs and legacy commit statuses** count; tailfix never declares success while any check is red.
+- **Both check runs and legacy commit statuses** count; tailfix never declares success while any check is red or a workflow run is unfinished (jobs waiting for others through `needs:` are not listed as checks yet).
 - **Repeated failures do not run up costs.** When a check of the PR fails after the LLM was asked (unusable answer, timeout, rejected push), the wait before the next try doubles, and after 5 failures in a row tailfix comments and stops. LLM and GitHub outages do not count.
 - **CI that takes longer** than ~30 minutes per run may need a larger `ci.max_watch` (worst case ≈ first run + re-run + 3 × (fix run + re-run)).
 
@@ -483,7 +485,8 @@ tailfix keeps no list of "known errors" of its own: every PR and issue it opens 
 | any item labelled `tailfix:ignore` | skips for good, until the label is removed |
 
 - Skips are cached for 5 minutes, so a flood of one error costs one GitHub lookup per 5 minutes.
-- LLM or GitHub outages do not open issues; the signature backs off for 1 hour.
+- A failed run does not open an issue; the signature backs off for 1 hour, doubling with every further failure up to 24 hours, because each retry pays for the same analysis. Outages do not make the wait grow, and when the LLM was unavailable before anything was spent the retry comes after 5 minutes. To retry at once after fixing e.g. a token permission, restart tailfix; with `state.kind: postgres` the wait survives a restart, so also delete the rows in `signature_backoff` first.
+- Once `pipeline.max_runs_per_hour` is reached, further errors are skipped with a warning and handled when they occur again after a run becomes free. The limit is counted in memory, per tailfix process.
 - With PostgreSQL, two tailfix instances never handle the same signature at once (advisory lock).
 - **Known limitation:** if someone removes the `tailfix` label from a PR *and* the state store has no record of it (e.g. `state.kind: memory` after a restart), tailfix no longer sees that PR.
 
@@ -512,6 +515,8 @@ Covered keys: `password`, `passwd`, `pwd`, `token`, `api_key`, `apikey`, `secret
 - the error type, occurrence count and event count,
 - **the contents of source files** fetched from the repository (stack-trace files and files named by the analysis).
 
+Files over 128 KB are left out, and one prompt carries at most 384 KB of source.
+
 Raw log bodies and stack traces are not sent to the LLM; stack traces are only parsed locally to find file paths. When tailfix opens a GitHub **issue**, it quotes up to 3 redacted sample events in it.
 
 For the CI feedback loop the LLM additionally receives the PR's diff, the files involved read from the PR branch, and an **excerpt of the failed job's log** (ANSI codes and timestamps stripped, at most 300 lines / 32 KB around the first failure, redacted like Loki messages). Polling CI never calls the LLM.
@@ -527,6 +532,7 @@ The LLM proposes edits; Go code decides what reaches GitHub. The model has no to
 - **No new files** — every edit must target an existing file that was given to the model as context.
 - **Draft PRs** — every PR is a draft and needs human review before merging.
 - **Existing tests are never changed** — in a test file (`src/test/`, `*Test.java`, `*.spec.ts`, `test_*.py`, `*_test.go`, …) an edit may only insert whole new lines before or after existing code, and never `@Disabled`, `.skip(`, `t.Skip`, `pytest.mark.skip` and similar. Commenting out, wrapping or editing an assertion is rejected.
+- **Nobody is notified by accident** — `@Transactional` and similar words in generated text are published so that GitHub does not treat them as mentions.
 - **Hands off once a human steps in** — CI follow-up commits are pushed without force and only while the PR is a draft whose head is tailfix's own last commit.
 
 ---
@@ -582,6 +588,8 @@ open http://localhost:3000   # Loki is pre-configured as a datasource
 docker compose down -v
 ```
 
+Loki, Grafana (anonymous admin) and PostgreSQL are published on `127.0.0.1` only, and tailfix runs as an unprivileged user (uid 10001), so the mounted `config.yaml` and any `_FILE` secrets must be readable by that user.
+
 The `tailfix` service has `stop_grace_period: 2m`, so a PR being opened when you run `docker compose stop` can finish (Docker's default is 10 s).
 
 The `postgres` service stores tailfix's state (named volume `postgres-data`); its password comes from `TAILFIX_POSTGRES_PASSWORD` in `.env` (default `tailfix` for local use only), and `docker-compose.yml` builds `TAILFIX_DATABASE_URL` from it.
@@ -604,7 +612,7 @@ make cover    # test + coverage gate (≥ 80%)
 make run      # go run ./cmd/tailfix run --config config.yaml
 ```
 
-CI (`.github/workflows/ci.yml`) runs formatting, vet, build, all tests including the PostgreSQL ones, the coverage gate, the race detector and a vulnerability scan on every pull request.
+CI (`.github/workflows/ci.yml`) runs formatting, vet, build, all tests including the PostgreSQL ones, the coverage gate, the race detector and a vulnerability scan and an image build on every pull request.
 
 ### Adding a new LLM provider
 

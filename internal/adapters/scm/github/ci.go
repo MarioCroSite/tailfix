@@ -3,12 +3,14 @@ package github
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
+	"strings"
 	"unicode/utf8"
 
 	"tailfix/internal/ports"
@@ -93,7 +95,8 @@ func (o *PROpener) GetPR(ctx context.Context, number int) (ports.PRState, error)
 	return ports.PRState{Draft: pr.Draft, Open: pr.State == "open", Merged: pr.Merged, HeadSHA: pr.Head.SHA, BaseRef: pr.Base.Ref, Body: pr.Body}, nil
 }
 
-// Checks returns the check runs and legacy commit statuses of sha.
+// Checks returns the check runs, legacy commit statuses and unfinished GitHub
+// Actions workflow runs of sha.
 func (o *PROpener) Checks(ctx context.Context, sha string) ([]ports.CheckResult, error) {
 	var out []ports.CheckResult
 	for page := 1; ; page++ {
@@ -159,6 +162,39 @@ func (o *PROpener) Checks(ctx context.Context, sha string) ([]ports.CheckResult,
 			break
 		}
 	}
+	unfinished, err := o.unfinishedRuns(ctx, sha)
+	if err != nil {
+		return nil, err
+	}
+	return append(out, unfinished...), nil
+}
+
+// unfinishedRuns reports workflow runs still in progress. Jobs waiting for
+// others (needs:) have no check run yet, so check runs alone can all be green
+// before the workflow is done. Without Actions access there is nothing to add.
+func (o *PROpener) unfinishedRuns(ctx context.Context, sha string) ([]ports.CheckResult, error) {
+	var resp struct {
+		WorkflowRuns []struct {
+			Name   string `json:"name"`
+			Status string `json:"status"`
+		} `json:"workflow_runs"`
+	}
+	q := url.Values{"head_sha": {sha}, "per_page": {"100"}}
+	err := o.getCached(ctx, "list workflow runs", o.repoURL("actions", "runs")+"?"+q.Encode(), &resp)
+	var httpErr *resilience.HTTPError
+	if errors.As(err, &httpErr) && (httpErr.StatusCode == http.StatusForbidden || httpErr.StatusCode == http.StatusNotFound) &&
+		!strings.Contains(httpErr.Detail, "rate limit") {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []ports.CheckResult
+	for _, run := range resp.WorkflowRuns {
+		if run.Status != "completed" {
+			out = append(out, ports.CheckResult{Name: run.Name})
+		}
+	}
 	return out, nil
 }
 
@@ -192,8 +228,9 @@ func (o *PROpener) PRFiles(ctx context.Context, number int) ([]ports.PRFile, err
 	return out, nil
 }
 
-// JobLog downloads a GitHub Actions job log, "" when none exists. GitHub answers with a redirect to
-// short-lived storage; the token is not forwarded there.
+// JobLog downloads a GitHub Actions job log, "" when none exists. GitHub
+// answers with a redirect to short-lived storage; the token is not forwarded
+// there.
 func (o *PROpener) JobLog(ctx context.Context, jobID int64) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, o.repoURL("actions", "jobs", strconv.FormatInt(jobID, 10), "logs"), nil)
 	if err != nil {

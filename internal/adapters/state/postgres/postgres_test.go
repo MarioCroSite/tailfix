@@ -24,7 +24,7 @@ func testDSN(t *testing.T) string {
 
 func openTest(t *testing.T) *Store {
 	t.Helper()
-	s, err := Open(context.Background(), testDSN(t))
+	s, err := Open(context.Background(), testDSN(t), 0)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = s.Close() })
 	return s
@@ -71,7 +71,7 @@ func TestPostgresLockLostOnConnectionDeath(t *testing.T) {
 func TestOpenBadDSN(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_, err := Open(ctx, "postgres://u:s3cret@127.0.0.1:1/x?connect_timeout=1")
+	_, err := Open(ctx, "postgres://u:s3cret@127.0.0.1:1/x?connect_timeout=1", 0)
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), "s3cret")
 }
@@ -94,7 +94,7 @@ func TestLockKeyStablePerSource(t *testing.T) {
 }
 
 func TestOpenInvalidDSN(t *testing.T) {
-	_, err := Open(context.Background(), "::not a dsn::s3cret")
+	_, err := Open(context.Background(), "::not a dsn::s3cret", 0)
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), "s3cret")
 }
@@ -118,4 +118,10 @@ func TestWatchArgsEncodesHistoryAndZeroCheckedAt(t *testing.T) {
 	args, err = watchArgs(w)
 	require.NoError(t, err)
 	assert.Equal(t, time.Unix(100, 0), args[9])
+}
+
+func TestPoolSizeCoversLongLivedConnections(t *testing.T) {
+	assert.EqualValues(t, 20, poolSize("postgres://h/x", 8, 6))
+	assert.EqualValues(t, 40, poolSize("postgres://h/x", 8, 30), "30 held connections leave room for short queries")
+	assert.EqualValues(t, 5, poolSize("postgres://h/x?pool_max_conns=5", 5, 30), "an explicit limit wins")
 }

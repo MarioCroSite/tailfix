@@ -196,3 +196,25 @@ func TestAssemblerOldestPending(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, t0, oldest)
 }
+
+func TestAssemblerJoinsRecoveredGoPanics(t *testing.T) {
+	stack := []string{"goroutine 7 [running]:", "net/http.(*conn).serve.func1()", "\t/usr/local/go/src/net/http/server.go:1947 +0xbe",
+		"main.(*H).Get(0x0)", "\t/app/h.go:42 +0x1d"}
+	for _, first := range []string{"2026/12/26 10:00:00 http: panic serving 10.0.0.1:5555: boom", "ERROR panic recovered: boom"} {
+		a := newAssembler()
+		lines := append([]string{first}, stack...)
+		assert.Empty(t, pushAll(a, "s", lines...))
+		all := a.FlushAll()
+		require.Len(t, all, 1)
+		assert.Equal(t, strings.Join(lines, "\n"), all[0].Text)
+	}
+}
+
+func TestAssemblerJoinsABareGoStack(t *testing.T) {
+	lines := []string{"goroutine 7 [running]:", "main.(*H).Get(0x0)", "\t/app/h.go:42 +0x1d"}
+	a := newAssembler()
+	assert.Len(t, pushAll(a, "s", append([]string{"INFO recovered"}, lines...)...), 1)
+	all := a.FlushAll()
+	require.Len(t, all, 1)
+	assert.Equal(t, strings.Join(lines, "\n"), all[0].Text)
+}

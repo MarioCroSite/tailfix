@@ -75,6 +75,7 @@ type fakeHost struct {
 	prErr      error
 	checksErr  error
 	commentErr error
+	respectCtx bool // fail calls whose context has ended
 }
 
 type push struct {
@@ -122,7 +123,10 @@ func (f *fakeHost) RerunFailedJobs(_ context.Context, id int64) error {
 	return nil
 }
 
-func (f *fakeHost) Comment(_ context.Context, _ int, body string) error {
+func (f *fakeHost) Comment(ctx context.Context, _ int, body string) error {
+	if f.respectCtx && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if f.commentErr != nil {
 		return f.commentErr
 	}

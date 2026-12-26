@@ -46,3 +46,4 @@ scm:
 # pipeline:
 #   timeout: 15m
 #   remediation_attempts: 2
+#   max_runs_per_hour: 10 # LLM runs across all services; 0 = unlimited

@@ -87,7 +87,7 @@ func Run(ctx context.Context, cfgPath string) error {
 		return fmt.Errorf("unsupported llm.kind %q", cfg.LLM.Kind)
 	}
 
-	store, err := openState(ctx, cfg.State.Kind)
+	store, err := openState(ctx, cfg.State.Kind, lokiSources(cfg)+maxConcurrentPipelines)
 	if err != nil {
 		return err
 	}
@@ -194,9 +194,10 @@ func Run(ctx context.Context, cfgPath string) error {
 			}
 			return pipeline.New(provider, r.target, status, opts...).Run(runCtx, inc, pub)
 		},
-		now:          time.Now,
-		log:          logger,
-		maxPipelines: maxConcurrentPipelines,
+		now:            time.Now,
+		log:            logger,
+		maxPipelines:   maxConcurrentPipelines,
+		maxRunsPerHour: cfg.Pipeline.MaxRunsPerHour,
 	})
 
 	ciWatchers := map[string]visitor{}
@@ -340,6 +341,7 @@ func Run(ctx context.Context, cfgPath string) error {
 		"state", cfg.State.Kind,
 		"ci_watch", cfg.CI.Enabled && len(ciWatchers) > 0,
 		"max_pipelines", maxConcurrentPipelines,
+		"max_runs_per_hour", cfg.Pipeline.MaxRunsPerHour,
 	)
 
 	<-ctx.Done()
@@ -357,9 +359,21 @@ func mapValues(m map[string]*route) []*route {
 	return out
 }
 
+// lokiSources counts the ingest workers, each of which holds a source lock.
+func lokiSources(cfg *config.Config) int {
+	n := 1
+	for _, t := range cfg.Targets {
+		if t.LokiQuery != "" {
+			n++
+		}
+	}
+	return n
+}
+
 // openState builds the configured state store; postgres fails fast when the
-// database is unset or unreachable.
-func openState(ctx context.Context, kind string) (ports.StateStore, error) {
+// database is unset or unreachable. longLived is how many locks, each holding
+// a database connection, may be taken at once.
+func openState(ctx context.Context, kind string, longLived int) (ports.StateStore, error) {
 	if kind != "postgres" {
 		return memoryState.New(), nil
 	}
@@ -372,7 +386,7 @@ func openState(ctx context.Context, kind string) (ports.StateStore, error) {
 	}
 	connectCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	store, err := postgresState.Open(connectCtx, dsn)
+	store, err := postgresState.Open(connectCtx, dsn, longLived)
 	if err != nil {
 		return nil, fmt.Errorf("state: %w", err)
 	}

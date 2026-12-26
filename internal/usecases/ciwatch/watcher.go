@@ -10,6 +10,7 @@ import (
 
 	"tailfix/internal/cilog"
 	"tailfix/internal/domain"
+	"tailfix/internal/ghtext"
 	"tailfix/internal/ports"
 	"tailfix/internal/repomap"
 	"tailfix/internal/resilience"
@@ -22,6 +23,7 @@ const (
 	// growing waits that is about half an hour at the default interval.
 	maxFailures       = 5
 	maxCauseInMessage = 60
+	giveUpTimeout     = 30 * time.Second
 	markerPrefix      = "<!-- tailfix:signature="
 	sectionHeading    = "## CI fixes by tailfix"
 )
@@ -72,7 +74,10 @@ func (w *Watcher) Visit(ctx context.Context, watch domain.CIWatch) (domain.CIWat
 	}
 	log := w.log.With("repo", watch.Repo, "pr", watch.PRNumber)
 	log.Warn("CI watch keeps failing, giving up", "failures", updated.Failures, "err", err)
-	done, commentErr := w.giveUp(ctx, updated, fmt.Sprintf("tailfix stopped watching this PR: it could not process the CI failure %d times in a row. "+
+	// The visit may have failed because its time ran out.
+	giveUpCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), giveUpTimeout)
+	defer cancel()
+	done, commentErr := w.giveUp(giveUpCtx, updated, fmt.Sprintf("tailfix stopped watching this PR: it could not process the CI failure %d times in a row. "+
 		"The tailfix log has the reason.", updated.Failures))
 	if commentErr != nil {
 		log.Warn("comment on giving up failed", "err", commentErr)
@@ -241,7 +246,7 @@ func (w *Watcher) fix(ctx context.Context, watch domain.CIWatch, v Verdict, prFi
 	}
 	attempt := watch.Attempts + 1
 	msg := fmt.Sprintf("fix(ci): tailfix attempt %d/%d — %s", attempt, w.cfg.MaxAttempts, truncate(v.Cause, maxCauseInMessage))
-	sha, err := w.host.PushCommit(ctx, watch.Branch, watch.LastSHA, res.Files, msg)
+	sha, err := w.host.PushCommit(ctx, watch.Branch, watch.LastSHA, res.Files, ghtext.NeutralizeMentions(msg))
 	if errors.Is(err, ports.ErrNotFastForward) {
 		watch.State = domain.WatchStopped
 		return watch, nil
@@ -271,7 +276,7 @@ func (w *Watcher) passed(ctx context.Context, watch domain.CIWatch, _ ports.PRSt
 			watch.State = domain.WatchStopped
 			return watch, nil
 		}
-		if err := w.host.UpdatePRBody(ctx, watch.PRNumber, withSection(pr.Body, fixesSection(watch))); err != nil {
+		if err := w.host.UpdatePRBody(ctx, watch.PRNumber, withSection(pr.Body, ghtext.NeutralizeMentions(fixesSection(watch)))); err != nil {
 			return watch, err
 		}
 	}
@@ -286,7 +291,7 @@ func (w *Watcher) giveUp(ctx context.Context, watch domain.CIWatch, comment stri
 		}
 		return watch, err
 	}
-	if err := w.host.Comment(ctx, watch.PRNumber, comment); err != nil {
+	if err := w.host.Comment(ctx, watch.PRNumber, ghtext.NeutralizeMentions(comment)); err != nil {
 		return watch, err
 	}
 	watch.State = domain.WatchGaveUp

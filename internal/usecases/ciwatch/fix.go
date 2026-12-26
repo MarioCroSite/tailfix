@@ -81,7 +81,8 @@ func Fix(ctx context.Context, llm ports.LLMProvider, host ports.CIHost, ix *repo
 }
 
 // contextFiles collects the pull request's files plus the files named in the
-// failure logs, resolved onto the repository and read at ref.
+// failure logs, resolved onto the repository and read at ref, within the size
+// budget of one prompt.
 func contextFiles(ctx context.Context, host ports.CIHost, ix *repomap.Index, ref string, failures []Failure, prFiles []ports.PRFile) ([]domain.SourceFile, error) {
 	var paths []string
 	seen := map[string]bool{}
@@ -104,6 +105,7 @@ func contextFiles(ctx context.Context, host ports.CIHost, ix *repomap.Index, ref
 		}
 	}
 	var out []domain.SourceFile
+	var budget patch.Budget
 	for _, p := range paths {
 		content, err := host.FetchFileAt(ctx, p, ref)
 		if errors.Is(err, ports.ErrFileNotFound) {
@@ -112,7 +114,7 @@ func contextFiles(ctx context.Context, host ports.CIHost, ix *repomap.Index, ref
 		if err != nil {
 			return nil, fmt.Errorf("fetch %s: %w", p, err)
 		}
-		if !utf8.ValidString(content) {
+		if !utf8.ValidString(content) || !budget.Take(content) {
 			continue
 		}
 		out = append(out, domain.SourceFile{Path: p, Content: content})

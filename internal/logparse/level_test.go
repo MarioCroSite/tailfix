@@ -87,3 +87,8 @@ func TestHasStackTrace(t *testing.T) {
 	assert.False(t, logparse.HasStackTrace("at least 3 retries"))
 	assert.False(t, logparse.HasStackTrace("retrying\n  at least once more"))
 }
+
+func TestRecoveredGoPanicIsAnError(t *testing.T) {
+	assert.Equal(t, logparse.LevelError, logparse.DetectLevel(nil, "2026/12/26 10:00:00 http: panic serving 10.0.0.1:5555: boom"))
+	assert.Equal(t, logparse.LevelError, logparse.DetectLevel(nil, "recovered: boom\ngoroutine 7 [running]:\nmain.f()\n\t/app/a.go:1 +0x1"))
+}

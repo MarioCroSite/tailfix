@@ -19,6 +19,11 @@ func TestNormalize(t *testing.T) {
 		"mail to jane.doe@example.com bounced":                           "mail to <*> bounced",
 		"bad pointer 0xdeadbeef":                                         "bad pointer <*>",
 		"object a1b2c3d4e5 missing":                                      "object <*> missing",
+		"took 15ms":                                                      "took <*>",
+		"took 2.75s":                                                     "took <*>",
+		"took 1h2m3.5s, 40% of 1.5GB":                                    "took <*>, <*>% of <*>",
+		"took 15µs":                                                      "took <*>",
+		"order ORD-12ab on http2":                                        "order ORD-<*> on http2",
 		"key 'abc' and \"def\" missing":                                  "key <*> and <*> missing",
 	}
 	for in, want := range cases {

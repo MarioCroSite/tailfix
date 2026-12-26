@@ -18,7 +18,7 @@ type Store struct {
 	cursors     map[string]time.Time
 	locks       map[string]chan struct{}
 	items       map[sigKey]map[int]domain.ItemRef
-	backoff     map[sigKey]time.Time
+	backoff     map[sigKey]domain.Backoff
 	occurrences map[sigKey]occurrence
 	sigLocks    map[sigKey]bool
 	watches     map[watchKey]domain.CIWatch
@@ -39,7 +39,7 @@ type occurrence struct {
 func New() *Store {
 	return &Store{
 		cursors: map[string]time.Time{}, locks: map[string]chan struct{}{},
-		items: map[sigKey]map[int]domain.ItemRef{}, backoff: map[sigKey]time.Time{},
+		items: map[sigKey]map[int]domain.ItemRef{}, backoff: map[sigKey]domain.Backoff{},
 		occurrences: map[sigKey]occurrence{}, sigLocks: map[sigKey]bool{},
 		watches: map[watchKey]domain.CIWatch{},
 	}
@@ -67,18 +67,18 @@ func (s *Store) Items(_ context.Context, repo, sig string) ([]domain.ItemRef, er
 	return out, nil
 }
 
-func (s *Store) SetBackoff(_ context.Context, repo, sig string, until time.Time) error {
+func (s *Store) SetBackoff(_ context.Context, repo, sig string, b domain.Backoff) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.backoff[sigKey{repo, sig}] = until
+	s.backoff[sigKey{repo, sig}] = b
 	return nil
 }
 
-func (s *Store) Backoff(_ context.Context, repo, sig string) (time.Time, bool, error) {
+func (s *Store) Backoff(_ context.Context, repo, sig string) (domain.Backoff, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	until, ok := s.backoff[sigKey{repo, sig}]
-	return until, ok, nil
+	b, ok := s.backoff[sigKey{repo, sig}]
+	return b, ok, nil
 }
 
 func (s *Store) RecordOccurrences(_ context.Context, repo, sig string, n int, at time.Time) error {

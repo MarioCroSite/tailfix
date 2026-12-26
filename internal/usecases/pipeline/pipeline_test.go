@@ -15,7 +15,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"tailfix/internal/domain"
 	"tailfix/internal/obs"
+	"tailfix/internal/patch"
 	"tailfix/internal/ports"
+	"tailfix/internal/resilience"
 	"tailfix/internal/usecases/pipeline"
 )
 
@@ -492,4 +494,40 @@ func TestIssueSampleIsNotCutInsideACharacter(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, tracker.issues, 1)
 	assert.True(t, utf8.ValidString(tracker.issues[0].Body))
+}
+
+type errLLM struct{ err error }
+
+func (e errLLM) Complete(context.Context, ports.LLMRequest) (ports.LLMResponse, error) {
+	return ports.LLMResponse{}, e.err
+}
+
+func TestUnavailableLLMIsMarked(t *testing.T) {
+	_, _, err := run(t, errLLM{&resilience.HTTPError{Op: "anthropic", StatusCode: 529}}, javaIncident())
+	assert.ErrorIs(t, err, pipeline.ErrLLMUnavailable)
+	_, _, err = run(t, errLLM{&resilience.HTTPError{Op: "anthropic", StatusCode: 400}}, javaIncident())
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, pipeline.ErrLLMUnavailable)
+}
+
+func TestHugeAffectedFileIsNotSent(t *testing.T) {
+	llm := &scriptedLLM{triage: actionable, analysis: analysisJSON("src/A.java", "src/Big.java"), patches: []any{patchJSON(validEdit)}}
+	f := &fakeFetcher{files: map[string]string{"src/A.java": javaSrc, "src/Big.java": strings.Repeat("x", patch.MaxFileBytes+1)}}
+	target, _, err := run(t, llm, testIncident(), pipeline.WithFileFetcher(f))
+	require.NoError(t, err)
+	assert.Equal(t, 1, target.calls)
+	assert.Less(t, len(llm.patchRequests()[0].User), 10_000)
+}
+
+func TestPublishedTextMentionsNobody(t *testing.T) {
+	reply, _ := json.Marshal(domain.Patch{Edits: []domain.FileEdit{validEdit}, PRTitle: "fix: add @Transactional", PRBody: "adds @Transactional"})
+	target, _, err := run(t, &scriptedLLM{triage: actionable, analysis: analysisJSON("src/A.java"), patches: []any{string(reply)}}, javaIncident())
+	require.NoError(t, err)
+	assert.NotContains(t, target.lastPatch.PRTitle+target.lastPatch.PRBody, "@Transactional")
+
+	tr := &captureTracker{}
+	_, _, err = run(t, &scriptedLLM{triage: `{"actionable":false,"severity":"low","summary":"ask @bob"}`}, javaIncident(), pipeline.WithIssueTracker(tr))
+	require.NoError(t, err)
+	require.Len(t, tr.issues, 1)
+	assert.NotContains(t, tr.issues[0].Body, "@bob")
 }

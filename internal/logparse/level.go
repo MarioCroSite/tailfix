@@ -40,6 +40,8 @@ var stackTraceRes = []*regexp.Regexp{
 	regexp.MustCompile(`Exception in thread "`),
 	regexp.MustCompile(`Traceback \(most recent call last\):`),
 	regexp.MustCompile(`(?m)^panic: `),
+	regexp.MustCompile(`\bhttp: panic serving `), // recovered by net/http
+	regexp.MustCompile(`(?m)^goroutine \d+ \[running\]:`),
 	regexp.MustCompile(`(?m)^Caused by: `),
 	regexp.MustCompile(`(?m)^\s*at [\w$.<>]+\([\w$]+\.(?:java|kt|scala|groovy):\d+\)`),
 	regexp.MustCompile(`(?m)^\s+at .*?\(?[^\s()]+:\d+:\d+\)?$`),

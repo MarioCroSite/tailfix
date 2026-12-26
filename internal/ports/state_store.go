@@ -19,8 +19,8 @@ type StateStore interface {
 	// Signature state, keyed by target repo and signature key.
 	RecordItem(ctx context.Context, repo, sig string, item domain.ItemRef) error
 	Items(ctx context.Context, repo, sig string) ([]domain.ItemRef, error) // ascending Number
-	SetBackoff(ctx context.Context, repo, sig string, until time.Time) error
-	Backoff(ctx context.Context, repo, sig string) (until time.Time, found bool, err error)
+	SetBackoff(ctx context.Context, repo, sig string, b domain.Backoff) error
+	Backoff(ctx context.Context, repo, sig string) (b domain.Backoff, found bool, err error)
 	RecordOccurrences(ctx context.Context, repo, sig string, n int, at time.Time) error
 	PruneOccurrences(ctx context.Context, before time.Time) error
 	// TryLockSignature is non-blocking; ok=false means another holder has it.

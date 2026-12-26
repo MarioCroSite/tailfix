@@ -25,11 +25,14 @@ import (
 //go:embed migrations/*.sql
 var migrationsFS embed.FS
 
-// defaultMaxConns sizes the pool for one connection per Loki source lock,
-// one per concurrent pipeline's signature lock, and short queries; pgx's own
-// default (max(4, NumCPU)) can run dry and stall the agent. A DSN setting
+// The pool must cover one connection per Loki source lock, one per concurrent
+// pipeline's signature lock, and short queries; pgx's own default
+// (max(4, NumCPU)) can run dry and stall the agent. A DSN setting
 // pool_max_conns wins.
-const defaultMaxConns = 20
+const (
+	defaultMaxConns = 20
+	shortQueryConns = 10
+)
 
 // migrationLockKey serialises migrations when several instances start together.
 const migrationLockKey int64 = 0x7461696c666978 // "tailfix"
@@ -40,15 +43,14 @@ type Store struct {
 }
 
 // Open connects to dsn, verifies the connection, and applies pending
-// migrations. Errors never include the DSN, which carries the password.
-func Open(ctx context.Context, dsn string) (*Store, error) {
+// migrations. longLived is how many connections locks may hold at once.
+// Errors never include the DSN, which carries the password.
+func Open(ctx context.Context, dsn string, longLived int) (*Store, error) {
 	cfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
 		return nil, errors.New("postgres: invalid TAILFIX_DATABASE_URL")
 	}
-	if !strings.Contains(dsn, "pool_max_conns") && cfg.MaxConns < defaultMaxConns {
-		cfg.MaxConns = defaultMaxConns
-	}
+	cfg.MaxConns = poolSize(dsn, cfg.MaxConns, longLived)
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("postgres: connect: %w", err)
@@ -63,6 +65,14 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+// poolSize leaves shortQueryConns free beside the connections held for long.
+func poolSize(dsn string, configured int32, longLived int) int32 {
+	if strings.Contains(dsn, "pool_max_conns") {
+		return configured
+	}
+	return max(configured, defaultMaxConns, int32(longLived+shortQueryConns))
 }
 
 type migration struct {
@@ -244,25 +254,27 @@ func (s *Store) Items(ctx context.Context, repo, sig string) ([]domain.ItemRef, 
 	return out, nil
 }
 
-func (s *Store) SetBackoff(ctx context.Context, repo, sig string, until time.Time) error {
-	_, err := s.pool.Exec(ctx, `INSERT INTO signature_backoff (repo, signature, until_ns) VALUES ($1, $2, $3)
-		ON CONFLICT (repo, signature) DO UPDATE SET until_ns = EXCLUDED.until_ns`, repo, sig, until.UnixNano())
+func (s *Store) SetBackoff(ctx context.Context, repo, sig string, b domain.Backoff) error {
+	_, err := s.pool.Exec(ctx, `INSERT INTO signature_backoff (repo, signature, until_ns, failures) VALUES ($1, $2, $3, $4)
+		ON CONFLICT (repo, signature) DO UPDATE SET until_ns = EXCLUDED.until_ns, failures = EXCLUDED.failures`,
+		repo, sig, b.Until.UnixNano(), b.Failures)
 	if err != nil {
 		return fmt.Errorf("postgres: set backoff: %w", err)
 	}
 	return nil
 }
 
-func (s *Store) Backoff(ctx context.Context, repo, sig string) (time.Time, bool, error) {
+func (s *Store) Backoff(ctx context.Context, repo, sig string) (domain.Backoff, bool, error) {
 	var ns int64
-	err := s.pool.QueryRow(ctx, `SELECT until_ns FROM signature_backoff WHERE repo = $1 AND signature = $2`, repo, sig).Scan(&ns)
+	var failures int
+	err := s.pool.QueryRow(ctx, `SELECT until_ns, failures FROM signature_backoff WHERE repo = $1 AND signature = $2`, repo, sig).Scan(&ns, &failures)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return time.Time{}, false, nil
+		return domain.Backoff{}, false, nil
 	}
 	if err != nil {
-		return time.Time{}, false, fmt.Errorf("postgres: backoff: %w", err)
+		return domain.Backoff{}, false, fmt.Errorf("postgres: backoff: %w", err)
 	}
-	return time.Unix(0, ns), true, nil
+	return domain.Backoff{Until: time.Unix(0, ns), Failures: failures}, true, nil
 }
 
 func (s *Store) RecordOccurrences(ctx context.Context, repo, sig string, n int, at time.Time) error {

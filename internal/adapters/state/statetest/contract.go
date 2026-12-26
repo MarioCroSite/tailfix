@@ -110,11 +110,16 @@ func Run(t *testing.T, newStore func(t *testing.T) ports.StateStore) {
 		require.NoError(t, err)
 		assert.False(t, found)
 		until := time.Unix(0, 1700000000123456789)
-		require.NoError(t, s.SetBackoff(ctx, repo, "sig", until))
+		require.NoError(t, s.SetBackoff(ctx, repo, "sig", domain.Backoff{Until: until, Failures: 3}))
 		got, found, err := s.Backoff(ctx, repo, "sig")
 		require.NoError(t, err)
 		require.True(t, found)
-		assert.Equal(t, until.UnixNano(), got.UnixNano())
+		assert.Equal(t, until.UnixNano(), got.Until.UnixNano())
+		assert.Equal(t, 3, got.Failures)
+		require.NoError(t, s.SetBackoff(ctx, repo, "sig", domain.Backoff{Until: until}))
+		got, _, err = s.Backoff(ctx, repo, "sig")
+		require.NoError(t, err)
+		assert.Zero(t, got.Failures)
 	})
 
 	t.Run("OccurrencesAccumulate", func(t *testing.T) {

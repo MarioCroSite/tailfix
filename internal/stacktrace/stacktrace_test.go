@@ -118,3 +118,50 @@ func TestParseNoTrace(t *testing.T) {
 	assert.Equal(t, "SQLException", tr.ErrorType)
 	assert.Empty(t, tr.Frames)
 }
+
+const goStack = "goroutine 7 [running]:\n" +
+	"net/http.(*conn).serve.func1()\n\t/usr/local/go/src/net/http/server.go:1947 +0xbe\n" +
+	"main.(*H).Get(0x0)\n\t/app/internal/api/h.go:42 +0x1d"
+
+func TestParseRecoveredGoPanics(t *testing.T) {
+	want := stacktrace.Frame{File: "/app/internal/api/h.go", Function: "(*H).Get", Line: 42}
+	for msg, errType := range map[string]string{
+		"2026/12/26 10:00:00 http: panic serving 10.0.0.1:5555: runtime error: invalid memory address or nil pointer dereference\n" + goStack: "nil pointer dereference",
+		"ERROR panic recovered: runtime error: index out of range [5] with length 3\n" + goStack:                                              "index out of range",
+		"ERROR request failed\n" + goStack: "",
+	} {
+		tr := stacktrace.Parse(msg)
+		assert.Equal(t, errType, tr.ErrorType, msg)
+		require.Len(t, tr.Frames, 2, msg)
+		assert.Equal(t, want, tr.Frames[1])
+	}
+}
+
+func TestParseZapStacktrace(t *testing.T) {
+	tr := stacktrace.Parse("boom\nmain.(*H).Get\n\t/app/internal/api/h.go:42\nmain.main\n\t/app/main.go:9")
+	assert.Equal(t, []stacktrace.Frame{
+		{File: "/app/internal/api/h.go", Function: "(*H).Get", Line: 42},
+		{File: "/app/main.go", Function: "main", Line: 9},
+	}, tr.Frames)
+}
+
+func TestParseNodeErrorAfterLevel(t *testing.T) {
+	assert.Equal(t, "TypeError", stacktrace.Parse("ERROR TypeError: x is undefined\n    at add (/app/src/cart.ts:1:2)").ErrorType)
+}
+
+// The recovery middleware that logs the stack is above the panic; the code
+// that panicked is below it.
+func TestParseGoSkipsTheRecoveryHandler(t *testing.T) {
+	want := []stacktrace.Frame{{File: "/app/internal/api/h.go", Function: "(*H).Get", Line: 42}}
+	debugStack := "ERROR panic recovered: boom\ngoroutine 7 [running]:\n" +
+		"runtime/debug.Stack()\n\t/usr/local/go/src/runtime/debug/stack.go:26 +0x5e\n" +
+		"main.recoverer.func1()\n\t/app/internal/mw/recover.go:12 +0x3c\n" +
+		"panic({0x1, 0x2})\n\t/usr/local/go/src/runtime/panic.go:785 +0x132\n" +
+		"main.(*H).Get(0x0)\n\t/app/internal/api/h.go:42 +0x1d"
+	assert.Equal(t, want, stacktrace.Parse(debugStack).Frames)
+
+	zap := "panic recovered\nmain.recoverer.func1\n\t/app/internal/mw/recover.go:12\n" +
+		"runtime.gopanic\n\truntime/panic.go:785\nruntime.sigpanic\n\truntime/signal_unix.go:917\n" +
+		"main.(*H).Get\n\t/app/internal/api/h.go:42"
+	assert.Equal(t, want, stacktrace.Parse(zap).Frames)
+}

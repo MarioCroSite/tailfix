@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
@@ -15,8 +16,10 @@ import (
 	"tailfix/internal/branchname"
 	"tailfix/internal/config"
 	"tailfix/internal/domain"
+	"tailfix/internal/patch"
 	"tailfix/internal/ports"
 	"tailfix/internal/repomap"
+	"tailfix/internal/resilience"
 	"tailfix/internal/signature"
 	"tailfix/internal/usecases/ciwatch"
 	"tailfix/internal/usecases/dedup"
@@ -232,10 +235,10 @@ func TestDispatcherBackoffOnError(t *testing.T) {
 	env.send(userTrace)
 	env.tick()
 	require.Equal(t, 1, env.runner.count())
-	until, found, err := env.store.Backoff(context.Background(), "o/r", userSignature(t).Key)
+	b, found, err := env.store.Backoff(context.Background(), "o/r", userSignature(t).Key)
 	require.NoError(t, err)
 	require.True(t, found)
-	assert.Equal(t, env.clock.now().Add(time.Hour), until)
+	assert.Equal(t, env.clock.now().Add(time.Hour), b.Until)
 
 	env.runner.err = nil
 	env.clock.add(10 * time.Minute)
@@ -334,11 +337,11 @@ func (c *concurrencyStore) RecordItem(ctx context.Context, repo, sig string, ite
 	return c.Store.RecordItem(ctx, repo, sig, item)
 }
 
-func (c *concurrencyStore) SetBackoff(ctx context.Context, repo, sig string, until time.Time) error {
+func (c *concurrencyStore) SetBackoff(ctx context.Context, repo, sig string, b domain.Backoff) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return c.Store.SetBackoff(ctx, repo, sig, until)
+	return c.Store.SetBackoff(ctx, repo, sig, b)
 }
 
 func TestDispatcherBoundsConcurrentSignatureLocks(t *testing.T) {
@@ -434,4 +437,111 @@ func TestDispatcherRoutesServiceToItsTarget(t *testing.T) {
 	env.tick()
 	require.Equal(t, 1, env.runner.count())
 	assert.Equal(t, "acme/payments", env.runner.calls[0].inc.Repo)
+}
+
+func (e *dispatchEnv) backoff(t *testing.T) domain.Backoff {
+	t.Helper()
+	b, _, err := e.store.Backoff(context.Background(), "o/r", userSignature(t).Key)
+	require.NoError(t, err)
+	return b
+}
+
+// A permanent problem (e.g. a missing token permission) must not pay for the
+// same analysis every hour.
+func TestDispatcherBackoffGrowsUpToADay(t *testing.T) {
+	env := newDispatchEnv(t)
+	env.runner.err = errors.New("open PR: 403")
+	for i, want := range []time.Duration{1, 2, 4, 8, 16, 24, 24} {
+		env.send(userTrace)
+		env.tick()
+		require.Equal(t, i+1, env.runner.count())
+		assert.Equal(t, want*time.Hour, env.backoff(t).Until.Sub(env.clock.now()))
+		env.clock.add(want * time.Hour)
+	}
+	env.runner.err = nil
+	env.send(userTrace)
+	env.tick()
+	assert.Zero(t, env.backoff(t).Failures, "a successful run starts over")
+}
+
+func TestDispatcherRetriesSoonWhenLLMWasUnavailable(t *testing.T) {
+	env := newDispatchEnv(t)
+	env.runner.err = fmt.Errorf("triage: %w", pipeline.ErrLLMUnavailable)
+	env.send(userTrace)
+	env.tick()
+	b := env.backoff(t)
+	assert.Equal(t, 5*time.Minute, b.Until.Sub(env.clock.now()))
+	assert.Zero(t, b.Failures)
+}
+
+// GitHub going down after the analysis was paid for is not a reason to pay
+// again within minutes, nor to wait ever longer.
+func TestDispatcherOutageAfterAnalysisWaitsAnHour(t *testing.T) {
+	env := newDispatchEnv(t)
+	env.runner.err = fmt.Errorf("open PR: %w", &resilience.HTTPError{Op: "github", StatusCode: 502})
+	for range 2 {
+		env.send(userTrace)
+		env.tick()
+		assert.Equal(t, time.Hour, env.backoff(t).Until.Sub(env.clock.now()))
+		env.clock.add(time.Hour)
+	}
+}
+
+func TestDispatcherLimitsRunsPerHour(t *testing.T) {
+	env := newDispatchEnv(t)
+	env.d.maxRunsPerHour = 1
+	env.send(userTrace)
+	env.tick()
+	env.clock.add(10 * time.Minute)
+	env.send(orderTrace)
+	env.tick()
+	require.Equal(t, 1, env.runner.count(), "the second error waits")
+
+	env.clock.add(49 * time.Minute)
+	env.send(orderTrace)
+	env.tick()
+	require.Equal(t, 1, env.runner.count())
+	env.clock.add(time.Minute)
+	env.send(orderTrace)
+	env.tick()
+	assert.Equal(t, 2, env.runner.count(), "it runs once the hour has passed")
+}
+
+func TestDispatcherUnavailableLLMDoesNotUseTheHourlyLimit(t *testing.T) {
+	env := newDispatchEnv(t)
+	env.d.maxRunsPerHour = 1
+	env.runner.err = pipeline.ErrLLMUnavailable
+	env.send(userTrace)
+	env.tick()
+	env.runner.err = nil
+	env.send(orderTrace)
+	env.tick()
+	assert.Equal(t, 2, env.runner.count())
+}
+
+func TestEnrichSkipsHugeFiles(t *testing.T) {
+	files := enrich(context.Background(), []string{"big.go", "a.go"}, staticFetcher{"big.go": strings.Repeat("x", patch.MaxFileBytes+1), "a.go": "x"})
+	require.Len(t, files, 1)
+	assert.Equal(t, "a.go", files[0].Path)
+}
+
+// An incident may queue for a pipeline slot for minutes; the hourly limit
+// counts from when it really starts.
+func TestDispatcherCountsARunFromItsStart(t *testing.T) {
+	env := newDispatchEnv(t)
+	env.d.maxRunsPerHour = 1
+	env.d.sem = make(chan struct{}, 1)
+	env.d.sem <- struct{}{}
+	env.send(userTrace)
+	env.d.tick(context.Background())
+	time.Sleep(50 * time.Millisecond) // the incident is now queued
+	env.clock.add(30 * time.Minute)
+	<-env.d.sem
+	env.d.wait()
+	require.Equal(t, 1, env.runner.count())
+
+	env.clock.add(40 * time.Minute)
+	env.send(orderTrace)
+	env.tick()
+	assert.Equal(t, 1, env.runner.count(), "only 40 minutes since the first run started")
 }

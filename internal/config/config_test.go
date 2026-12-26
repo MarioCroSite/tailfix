@@ -52,6 +52,7 @@ func TestLoadDefaults(t *testing.T) {
 	assert.Equal(t, 5*time.Minute, cfg.LLM.Timeout)
 	assert.Equal(t, 15*time.Minute, cfg.Pipeline.Timeout)
 	assert.Equal(t, 2, cfg.Pipeline.RemediationAttempts)
+	assert.Equal(t, 10, cfg.Pipeline.MaxRunsPerHour)
 	assert.Equal(t, 2*time.Second, cfg.Ingest.Delay)
 	assert.Equal(t, 5*time.Minute, cfg.Ingest.Lookback)
 	assert.Equal(t, time.Hour, cfg.Ingest.MaxCatchup)
@@ -95,6 +96,15 @@ pipeline:
 `))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "pipeline.remediation_attempts")
+}
+
+func TestValidateMaxRunsPerHour(t *testing.T) {
+	_, err := config.Load(writeConfig(t, `
+pipeline:
+  max_runs_per_hour: -1
+`))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "pipeline.max_runs_per_hour")
 }
 
 func TestLoadMissingFile(t *testing.T) {

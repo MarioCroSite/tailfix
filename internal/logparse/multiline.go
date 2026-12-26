@@ -26,12 +26,13 @@ var (
 	exceptionStartRes = []*regexp.Regexp{
 		regexp.MustCompile(`^([\w$]+\.)*[\w$]*(?:Exception|Error|Throwable|Exit|Interrupt|Warning)\b(?:: .*)?$`),
 		regexp.MustCompile(`^Traceback \(most recent call last\):`),
+		regexp.MustCompile(`^goroutine \d+ \[`),
 	}
 	goPanicRes = []*regexp.Regexp{
 		regexp.MustCompile(`^goroutine \d+ \[`),
 		regexp.MustCompile(`^\[signal `),
 		regexp.MustCompile(`^created by `),
-		regexp.MustCompile(`^[\w./\-*()]+\(.*\)$`),
+		regexp.MustCompile(`^[\w./\-*()\[\]]+\(.*\)$`),
 	}
 )
 
@@ -76,7 +77,7 @@ func (a *Assembler) Push(l Line) []Line {
 	}
 	a.pending[l.Stream] = &pending{
 		first: l, lines: []string{l.Text}, lastTs: l.Timestamp, touched: true,
-		goPanic: strings.HasPrefix(l.Text, "panic:") || strings.Contains(l.Text, "\ngoroutine "),
+		goPanic: strings.HasPrefix(l.Text, "panic:") || strings.HasPrefix(l.Text, "goroutine ") || strings.Contains(l.Text, "\ngoroutine "),
 	}
 	return done
 }

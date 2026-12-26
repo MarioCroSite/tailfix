@@ -9,9 +9,11 @@ import (
 	"unicode/utf8"
 
 	"tailfix/internal/domain"
+	"tailfix/internal/ghtext"
 	"tailfix/internal/obs"
 	"tailfix/internal/patch"
 	"tailfix/internal/ports"
+	"tailfix/internal/resilience"
 )
 
 // Output budgets per stage. They are caps, not targets, and cover the model's
@@ -41,6 +43,10 @@ func mustSchema[T any](name string) map[string]any {
 	}
 	return s
 }
+
+// ErrLLMUnavailable means a run ended before any LLM call succeeded because the
+// LLM was down or throttling: nothing was spent and it is worth trying soon.
+var ErrLLMUnavailable = errors.New("LLM unavailable")
 
 type Pipeline struct {
 	llm      ports.LLMProvider
@@ -126,6 +132,9 @@ func (p *Pipeline) Run(ctx context.Context, inc domain.Incident, pub Publish) (R
 
 	triage, err := p.triage(ctx, inc)
 	if err != nil {
+		if resilience.IsOutage(err) {
+			err = fmt.Errorf("%w: %w", ErrLLMUnavailable, err)
+		}
 		return Result{}, fmt.Errorf("triage: %w", err)
 	}
 	if !triage.Actionable {
@@ -173,8 +182,8 @@ func (p *Pipeline) Run(ctx context.Context, inc domain.Incident, pub Publish) (R
 	}
 	cs.Branch = pub.Branch
 	cs.Labels = pub.Labels
-	cs.PRTitle = titleLine(pub.TitlePrefix + cs.PRTitle)
-	cs.PRBody = joinParagraphs(pub.Header, cs.PRBody, pub.Marker)
+	cs.PRTitle = ghtext.NeutralizeMentions(titleLine(pub.TitlePrefix + cs.PRTitle))
+	cs.PRBody = joinParagraphs(pub.Header, ghtext.NeutralizeMentions(cs.PRBody), pub.Marker)
 
 	pr, err := p.target.OpenDraftPR(ctx, cs)
 	if err != nil {
@@ -215,7 +224,10 @@ func (p *Pipeline) noFix(ctx context.Context, inc domain.Incident, pub Publish, 
 		sampleEvents(inc.Events),
 		pub.Marker,
 	)
-	ref, err := p.issues.OpenIssue(ctx, ports.IssueRequest{Title: titleLine(pub.TitlePrefix + title + inc.Pattern), Body: body, Labels: pub.Labels})
+	ref, err := p.issues.OpenIssue(ctx, ports.IssueRequest{
+		Title: ghtext.NeutralizeMentions(titleLine(pub.TitlePrefix + title + inc.Pattern)),
+		Body:  ghtext.NeutralizeMentions(body), Labels: pub.Labels,
+	})
 	if err != nil {
 		return Result{}, fmt.Errorf("open issue: %w", err)
 	}
@@ -265,17 +277,28 @@ func joinParagraphs(parts ...string) string {
 }
 
 // editableFiles returns the files the patch may modify: incident source files
-// plus affected files from the analysis, restricted to editable source paths.
+// plus affected files from the analysis, restricted to editable source paths
+// and to the size budget of one prompt.
 func (p *Pipeline) editableFiles(ctx context.Context, inc domain.Incident, analysis domain.Analysis) []domain.SourceFile {
 	var files []domain.SourceFile
 	seen := map[string]bool{}
+	var budget patch.Budget
+	fits := func(f domain.SourceFile) bool {
+		if budget.Take(f.Content) {
+			return true
+		}
+		obs.LoggerFrom(ctx, p.log).Warn("source file left out: too large for the prompt", "path", f.Path, "bytes", len(f.Content))
+		return false
+	}
 	for _, f := range inc.SourceFiles {
 		f.Path = patch.NormalizePath(f.Path)
 		if seen[f.Path] || patch.CheckPath(f.Path) != nil || !utf8.ValidString(f.Content) {
 			continue
 		}
 		seen[f.Path] = true
-		files = append(files, f)
+		if fits(f) {
+			files = append(files, f)
+		}
 	}
 	if p.fetcher == nil {
 		return files
@@ -297,7 +320,9 @@ func (p *Pipeline) editableFiles(ctx context.Context, inc domain.Incident, analy
 		if !utf8.ValidString(content) {
 			continue
 		}
-		files = append(files, domain.SourceFile{Path: path, Content: content})
+		if f := (domain.SourceFile{Path: path, Content: content}); fits(f) {
+			files = append(files, f)
+		}
 	}
 	return files
 }

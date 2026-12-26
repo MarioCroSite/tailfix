@@ -2,16 +2,20 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
 	"tailfix/internal/branchname"
 	"tailfix/internal/config"
 	"tailfix/internal/domain"
+	"tailfix/internal/patch"
 	"tailfix/internal/ports"
 	"tailfix/internal/repomap"
+	"tailfix/internal/resilience"
 	"tailfix/internal/signature"
 	"tailfix/internal/usecases/ciwatch"
 	"tailfix/internal/usecases/dedup"
@@ -24,8 +28,12 @@ const (
 	maxDeferred = 1000
 	// skipSuppression is how long a skipped signature stays quiet.
 	skipSuppression = 5 * time.Minute
-	// failureBackoff is how long a signature waits after a transient failure.
-	failureBackoff = time.Hour
+	// failureBackoff is how long a signature waits after a failed run; it
+	// doubles with every further failure, up to maxFailureBackoff.
+	failureBackoff    = time.Hour
+	maxFailureBackoff = 24 * time.Hour
+	// unavailableBackoff applies when the LLM was down before anything was spent.
+	unavailableBackoff = 5 * time.Minute
 	// maxEnrichFiles bounds the source files fetched for one incident.
 	maxEnrichFiles = 3
 	// storeWriteTimeout bounds recording a run's outcome after shutdown began.
@@ -46,17 +54,18 @@ type route struct {
 type runFunc func(ctx context.Context, r *route, inc domain.Incident, pub pipeline.Publish) (pipeline.Result, error)
 
 type dispatcherDeps struct {
-	det          *detect.Detector
-	store        ports.StateStore
-	routes       map[string]*route // service → route
-	fallback     *route            // services without a target
-	ownQuery     map[string]bool   // services read by their own loki_query worker
-	naming       func(service string) config.Naming
-	minOcc       func(service string) int
-	run          runFunc
-	now          func() time.Time
-	log          *slog.Logger
-	maxPipelines int
+	det            *detect.Detector
+	store          ports.StateStore
+	routes         map[string]*route // service → route
+	fallback       *route            // services without a target
+	ownQuery       map[string]bool   // services read by their own loki_query worker
+	naming         func(service string) config.Naming
+	minOcc         func(service string) int
+	run            runFunc
+	now            func() time.Time
+	log            *slog.Logger
+	maxPipelines   int
+	maxRunsPerHour int // 0 = unlimited
 }
 
 // dispatcher turns error events into incidents and incidents into PRs or
@@ -69,6 +78,7 @@ type dispatcher struct {
 
 	mu       sync.Mutex
 	deferred []domain.LogEvent
+	runs     []time.Time // starts within the last hour, oldest first
 }
 
 func newDispatcher(deps dispatcherDeps) *dispatcher {
@@ -158,8 +168,7 @@ func (d *dispatcher) wait() { d.wg.Wait() }
 func (d *dispatcher) process(ctx context.Context, r *route, inc domain.Incident) {
 	log := d.log.With("incident_id", inc.ID, "signature", inc.SignatureShort, "repo", inc.Repo)
 	key := detect.Key{Repo: inc.Repo, Signature: inc.Signature}
-	now := d.now()
-	releaseUntil := now // when the detector may fire this signature again
+	releaseUntil := d.now() // when the detector may fire this signature again
 
 	defer func() { d.det.Release(key, releaseUntil) }()
 
@@ -171,6 +180,8 @@ func (d *dispatcher) process(ctx context.Context, r *route, inc domain.Incident)
 		return
 	}
 	defer func() { <-d.sem }()
+	now := d.now() // after queueing, which can take minutes
+	releaseUntil = now
 
 	if err := d.store.RecordOccurrences(ctx, inc.Repo, inc.Signature, inc.Occurrences, now); err != nil {
 		log.Warn("record occurrences", "err", err)
@@ -188,11 +199,12 @@ func (d *dispatcher) process(ctx context.Context, r *route, inc domain.Incident)
 	}
 	defer unlock()
 
-	if until, found, err := d.store.Backoff(ctx, inc.Repo, inc.Signature); err != nil {
+	previous, found, err := d.store.Backoff(ctx, inc.Repo, inc.Signature)
+	if err != nil {
 		log.Warn("read backoff", "err", err)
-	} else if found && now.Before(until) {
-		log.Info("signature in backoff after a failure, skipping", "until", until)
-		releaseUntil = until
+	} else if found && now.Before(previous.Until) {
+		log.Info("signature in backoff after a failure, skipping", "until", previous.Until)
+		releaseUntil = previous.Until
 		return
 	}
 
@@ -200,7 +212,8 @@ func (d *dispatcher) process(ctx context.Context, r *route, inc domain.Incident)
 	if r.checker != nil {
 		if decision, err = r.checker.Check(ctx, inc.Signature); err != nil {
 			log.Error("dedup check failed, backing off", "err", err)
-			releaseUntil = d.backoff(ctx, inc, now)
+			// Nothing was spent, so the failure count stays as it is.
+			releaseUntil = d.setBackoff(ctx, inc, domain.Backoff{Until: now.Add(failureBackoff), Failures: previous.Failures})
 			return
 		}
 		if !decision.Proceed {
@@ -208,6 +221,12 @@ func (d *dispatcher) process(ctx context.Context, r *route, inc domain.Incident)
 			releaseUntil = now.Add(skipSuppression)
 			return
 		}
+	}
+
+	if ok, until := d.startRun(now); !ok {
+		log.Warn("pipeline.max_runs_per_hour reached, skipping; the error is handled if it occurs again later", "until", until)
+		releaseUntil = until
+		return
 	}
 
 	inc.SourceFiles = enrich(ctx, inc.Frames, r.fetcher)
@@ -219,8 +238,14 @@ func (d *dispatcher) process(ctx context.Context, r *route, inc domain.Incident)
 	defer cancel()
 	if err != nil {
 		log.Error("pipeline error, backing off", "err", err)
-		releaseUntil = d.backoff(writeCtx, inc, now)
+		if errors.Is(err, pipeline.ErrLLMUnavailable) {
+			d.refundRun(now)
+		}
+		releaseUntil = d.setBackoff(writeCtx, inc, nextBackoff(previous, err, now))
 		return
+	}
+	if previous.Failures > 0 {
+		d.setBackoff(writeCtx, inc, domain.Backoff{Until: now})
 	}
 	for _, ref := range []*domain.ItemRef{res.PR, res.Issue} {
 		if ref == nil {
@@ -245,12 +270,52 @@ func (d *dispatcher) process(ctx context.Context, r *route, inc domain.Incident)
 	}
 }
 
-func (d *dispatcher) backoff(ctx context.Context, inc domain.Incident, now time.Time) time.Time {
-	until := now.Add(failureBackoff)
-	if err := d.store.SetBackoff(ctx, inc.Repo, inc.Signature, until); err != nil {
+// nextBackoff decides how long a signature waits after a failed run. Failures
+// that need a human, such as a missing token permission, wait ever longer
+// because every retry pays for the same analysis; outages pass by themselves.
+func nextBackoff(previous domain.Backoff, err error, now time.Time) domain.Backoff {
+	switch {
+	case errors.Is(err, pipeline.ErrLLMUnavailable):
+		return domain.Backoff{Until: now.Add(unavailableBackoff), Failures: previous.Failures}
+	case resilience.IsOutage(err):
+		return domain.Backoff{Until: now.Add(failureBackoff), Failures: previous.Failures}
+	}
+	wait := min(failureBackoff<<min(previous.Failures, 10), maxFailureBackoff)
+	return domain.Backoff{Until: now.Add(wait), Failures: previous.Failures + 1}
+}
+
+// startRun claims one of the maxRunsPerHour runs, or reports when the next one
+// becomes free.
+func (d *dispatcher) startRun(now time.Time) (ok bool, until time.Time) {
+	if d.maxRunsPerHour <= 0 {
+		return true, time.Time{}
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for len(d.runs) > 0 && now.Sub(d.runs[0]) >= time.Hour {
+		d.runs = d.runs[1:]
+	}
+	if len(d.runs) >= d.maxRunsPerHour {
+		return false, d.runs[0].Add(time.Hour)
+	}
+	d.runs = append(d.runs, now)
+	return true, time.Time{}
+}
+
+// refundRun gives back a run that started at the given time and spent nothing.
+func (d *dispatcher) refundRun(started time.Time) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if i := slices.IndexFunc(d.runs, started.Equal); i >= 0 {
+		d.runs = slices.Delete(d.runs, i, i+1)
+	}
+}
+
+func (d *dispatcher) setBackoff(ctx context.Context, inc domain.Incident, b domain.Backoff) time.Time {
+	if err := d.store.SetBackoff(ctx, inc.Repo, inc.Signature, b); err != nil {
 		d.log.Warn("store backoff", "err", err, "signature", inc.SignatureShort)
 	}
-	return until
+	return b.Until
 }
 
 // publish describes the branch, title, body framing and labels for a run.
@@ -303,18 +368,19 @@ func previousHeader(code string, prev *ports.TrackedItem) string {
 }
 
 // enrich fetches up to maxEnrichFiles in-repo files from the stack trace.
-// Errors are skipped: enrichment is best-effort.
+// Errors and files over the size budget are skipped: enrichment is best-effort.
 func enrich(ctx context.Context, frames []string, fetcher ports.FileFetcher) []domain.SourceFile {
 	if fetcher == nil {
 		return nil
 	}
 	var out []domain.SourceFile
+	var budget patch.Budget
 	for _, path := range frames {
 		if len(out) == maxEnrichFiles {
 			break
 		}
 		content, err := fetcher.FetchFile(ctx, path)
-		if err != nil {
+		if err != nil || !budget.Take(content) {
 			continue
 		}
 		out = append(out, domain.SourceFile{Path: path, Content: content})
