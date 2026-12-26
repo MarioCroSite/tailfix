@@ -108,7 +108,7 @@ This starts tailfix together with Loki, Grafana (<http://localhost:3000>) and Po
 
 > **Stop your other Docker Compose projects first.** tailfix reads the logs of all of them, and would look for their bugs in the repository you set above. To watch only one app, change `query` in the same file, for example to `'{service="payment-api"}'`.
 
-Already have Loki? See [Configuration](docs/configuration.md) for connecting to it, for Grafana Cloud and for several repositories, or [run tailfix without Docker](docs/development.md#run-without-docker).
+**Already have Loki?** Then you need only [one short `config.yaml` and two keys](docs/configuration.md#use-it-with-your-own-loki). The same page covers Grafana Cloud and several repositories. You can also [run tailfix without Docker](docs/development.md#run-without-docker).
 
 ## Is it safe?
 
