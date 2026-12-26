@@ -1,4 +1,7 @@
-.PHONY: build test test-integration vet lint cover run
+# Pinned so that a new linter release cannot break CI.
+GOLANGCI_LINT := go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
+
+.PHONY: build test test-integration vet lint fmt cover run
 
 build:
 	go build -o bin/tailfix ./cmd/tailfix
@@ -15,7 +18,10 @@ vet:
 	go vet ./...
 
 lint:
-	golangci-lint run ./...
+	$(GOLANGCI_LINT) run ./...
+
+fmt:
+	$(GOLANGCI_LINT) fmt ./...
 
 cover:
 	go test -coverprofile=coverage.out ./... && \

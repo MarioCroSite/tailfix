@@ -8,16 +8,17 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"tailfix/internal/cilog"
-	"tailfix/internal/domain"
-	"tailfix/internal/patch"
-	"tailfix/internal/ports"
-	"tailfix/internal/repomap"
+	"github.com/MarioCroSite/tailfix/internal/cilog"
+	"github.com/MarioCroSite/tailfix/internal/domain"
+	"github.com/MarioCroSite/tailfix/internal/patch"
+	"github.com/MarioCroSite/tailfix/internal/ports"
+	"github.com/MarioCroSite/tailfix/internal/repomap"
+	"github.com/MarioCroSite/tailfix/internal/schema"
 )
 
 const fixMaxTokens = 16000 // includes the model's thinking
 
-var patchSchema = mustSchema[domain.Patch]()
+var patchSchema = schema.MustFor[domain.Patch]()
 
 // FixResult is a validated follow-up patch; Files is nil when none was found.
 type FixResult struct {
@@ -44,7 +45,7 @@ func Fix(ctx context.Context, llm ports.LLMProvider, host ports.CIHost, ix *repo
 	user := "Cause: " + v.Cause + "\n\nFailing checks:" + failuresText(v.Ours) + historyText(w.History) + sourcesText(files)
 
 	var diags []string
-	for attempt := 0; attempt < llmAttempts; attempt++ {
+	for range llmAttempts {
 		req := user
 		if len(diags) > 0 {
 			req += "\n\nYour previous patch was rejected:\n- " + strings.Join(diags, "\n- ")

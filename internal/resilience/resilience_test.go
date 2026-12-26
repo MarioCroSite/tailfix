@@ -6,9 +6,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MarioCroSite/tailfix/internal/resilience"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"tailfix/internal/resilience"
 )
 
 func TestExecutorSucceeds(t *testing.T) {
@@ -63,8 +64,8 @@ func TestExecutorCircuitBreakerOpens(t *testing.T) {
 			Delay:            10 * time.Millisecond,
 		},
 	})
-	for i := 0; i < 3; i++ {
-		executor.Execute(context.Background(), func(_ context.Context) (string, error) { //nolint:errcheck
+	for range 3 {
+		executor.Execute(context.Background(), func(_ context.Context) (string, error) {
 			return "", &resilience.HTTPError{Op: "x", StatusCode: 503}
 		})
 	}
@@ -128,8 +129,8 @@ func TestCircuitBreakerIgnoresNonRetryable(t *testing.T) {
 	executor := resilience.NewExecutor[string](resilience.Config{
 		CircuitBreaker: resilience.CircuitBreakerConfig{Enabled: true, FailureThreshold: 3, SuccessThreshold: 1, Delay: time.Minute},
 	})
-	for i := 0; i < 5; i++ {
-		executor.Execute(context.Background(), func(_ context.Context) (string, error) { //nolint:errcheck
+	for range 5 {
+		executor.Execute(context.Background(), func(_ context.Context) (string, error) {
 			return "", errors.New("file not found")
 		})
 	}

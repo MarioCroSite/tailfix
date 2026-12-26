@@ -13,10 +13,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MarioCroSite/tailfix/internal/app"
+	"github.com/MarioCroSite/tailfix/internal/config"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"tailfix/internal/app"
-	"tailfix/internal/config"
 )
 
 func writeConfig(t *testing.T, content string) string {
@@ -166,9 +167,9 @@ targets:
 func TestRunLokiKindWiresUp(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]interface{}{
+		json.NewEncoder(w).Encode(map[string]any{
 			"status": "success",
-			"data":   map[string]interface{}{"resultType": "streams", "result": []interface{}{}},
+			"data":   map[string]any{"resultType": "streams", "result": []any{}},
 		})
 	}))
 	defer ts.Close()
@@ -281,7 +282,7 @@ type scriptedLoki struct {
 func (s *scriptedLoki) queue(level string, n int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for i := 0; i < n; i++ {
+	for i := range n {
 		ts := strconv.FormatInt(time.Now().Add(-time.Minute).UnixNano()+int64(len(s.pending)), 10)
 		s.pending = append(s.pending, []string{ts, fmt.Sprintf(`{"level":%q,"msg":"event %d"}`, level, i)})
 	}
@@ -297,7 +298,7 @@ func (s *scriptedLoki) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 		result = append(result, map[string]any{"stream": map[string]string{"service": "user-service"}, "values": values})
 	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+	json.NewEncoder(w).Encode(map[string]any{
 		"status": "success",
 		"data":   map[string]any{"resultType": "streams", "result": result},
 	})

@@ -5,6 +5,7 @@ package stacktrace
 
 import (
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -159,7 +160,7 @@ func parsePython(message string) Trace {
 func parseNode(message string) (Trace, bool) {
 	var t Trace
 	found := false
-	for _, line := range strings.Split(message, "\n") {
+	for line := range strings.SplitSeq(message, "\n") {
 		m := nodeFrameRe.FindStringSubmatch(line)
 		if m == nil {
 			continue
@@ -184,7 +185,7 @@ func parseJVM(message string) Trace {
 	var t Trace
 	blocks := [][]Frame{nil}
 	cause := ""
-	for _, line := range strings.Split(message, "\n") {
+	for line := range strings.SplitSeq(message, "\n") {
 		if m := jvmCauseRe.FindStringSubmatch(line); m != nil {
 			cause = simpleName(m[1])
 			blocks = append(blocks, nil)
@@ -196,8 +197,8 @@ func parseJVM(message string) Trace {
 		}
 		fqcn, method, file := m[1], m[2], m[3]
 		pkg, class := "", fqcn
-		if i := strings.LastIndex(fqcn, "."); i >= 0 {
-			pkg, class = fqcn[:i], fqcn[i+1:]
+		if before, after, ok := strings.CutLast(fqcn, "."); ok {
+			pkg, class = before, after
 		}
 		path := file
 		if pkg != "" {
@@ -207,8 +208,8 @@ func parseJVM(message string) Trace {
 		blocks[last] = append(blocks[last], Frame{File: path, Function: class + "." + method, Line: atoi(m[4])})
 	}
 	// The root cause is the last "Caused by" block; its frames matter most.
-	for i := len(blocks) - 1; i >= 0; i-- {
-		t.Frames = append(t.Frames, blocks[i]...)
+	for _, block := range slices.Backward(blocks) {
+		t.Frames = append(t.Frames, block...)
 	}
 	t.ErrorType = cause
 	if t.ErrorType == "" {
@@ -220,8 +221,8 @@ func parseJVM(message string) Trace {
 }
 
 func simpleName(qualified string) string {
-	if i := strings.LastIndex(qualified, "."); i >= 0 {
-		return qualified[i+1:]
+	if _, after, ok := strings.CutLast(qualified, "."); ok {
+		return after
 	}
 	return qualified
 }

@@ -1,3 +1,5 @@
+// Package ports declares what the use cases need from the outside world. Adapters
+// implement these interfaces.
 package ports
 
 import (
@@ -11,6 +13,7 @@ import (
 // max_tokens limit. A truncated response must never be treated as valid output.
 var ErrOutputTruncated = errors.New("llm output truncated (max_tokens)")
 
+// LLMRequest is one question; Schema describes the JSON expected back.
 type LLMRequest struct {
 	System     string
 	User       string
@@ -19,6 +22,7 @@ type LLMRequest struct {
 	MaxTokens  int // 0 = provider default
 }
 
+// LLMResponse is the text the model answered with.
 type LLMResponse struct {
 	Content string
 }
@@ -43,6 +47,7 @@ func extractJSONContent(s string) string {
 	return strings.TrimSpace(s)
 }
 
+// LLMProvider asks a language model.
 type LLMProvider interface {
 	Complete(ctx context.Context, req LLMRequest) (LLMResponse, error)
 }

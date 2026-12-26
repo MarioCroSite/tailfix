@@ -4,7 +4,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,7 +32,7 @@ type fakeLoki struct {
 func (f *fakeLoki) queue(msg string, n int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	for i := 0; i < n; i++ {
+	for range n {
 		f.seq++
 		ts := strconv.FormatInt(time.Now().UnixNano()+f.seq, 10)
 		f.pending = append(f.pending, []string{ts, msg})
@@ -50,7 +52,7 @@ func (f *fakeLoki) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 		})
 	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+	json.NewEncoder(w).Encode(map[string]any{
 		"status": "success",
 		"data":   map[string]any{"resultType": "streams", "result": result},
 	})
@@ -101,7 +103,7 @@ func (f *fakeAnthropic) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			} `json:"format"`
 		} `json:"output_config"`
 	}
-	json.Unmarshal(raw, &req) //nolint:errcheck
+	json.Unmarshal(raw, &req)
 	if req.ToolChoice != nil {
 		// Like Claude 5.5+ models, which do not support forced tool use.
 		w.WriteHeader(http.StatusBadRequest)
@@ -157,7 +159,7 @@ func (f *fakeAnthropic) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	text, _ := json.Marshal(input)
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+	json.NewEncoder(w).Encode(map[string]any{
 		"stop_reason": stop,
 		"content":     []map[string]any{{"type": "thinking", "thinking": ""}, {"type": "text", "text": string(text)}},
 	})
@@ -314,7 +316,7 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var body map[string]any
-	json.NewDecoder(r.Body).Decode(&body) //nolint:errcheck
+	json.NewDecoder(r.Body).Decode(&body)
 	w.Header().Set("Content-Type", "application/json")
 	enc := json.NewEncoder(w)
 	path := strings.TrimPrefix(r.URL.Path, "/repos/o/r")
@@ -326,35 +328,33 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		enc.Encode(map[string]any{"encoding": "base64", "content": base64.StdEncoding.EncodeToString([]byte(content))}) //nolint:errcheck
+		enc.Encode(map[string]any{"encoding": "base64", "content": base64.StdEncoding.EncodeToString([]byte(content))})
 	case get && path == "/git/trees/main":
 		var tree []any
 		for p := range e2eFiles {
 			tree = append(tree, map[string]any{"path": p, "type": "blob"})
 		}
-		enc.Encode(map[string]any{"tree": tree, "truncated": false}) //nolint:errcheck
+		enc.Encode(map[string]any{"tree": tree, "truncated": false})
 	case get && path == "/git/ref/heads/main":
-		enc.Encode(map[string]any{"object": map[string]string{"sha": "base-sha"}}) //nolint:errcheck
+		enc.Encode(map[string]any{"object": map[string]string{"sha": "base-sha"}})
 	case get && strings.HasPrefix(path, "/git/commits/"):
 		tree, ok := f.commitTree[strings.TrimPrefix(path, "/git/commits/")]
 		if !ok {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		enc.Encode(map[string]any{"tree": map[string]string{"sha": tree}}) //nolint:errcheck
+		enc.Encode(map[string]any{"tree": map[string]string{"sha": tree}})
 	case get && strings.HasPrefix(path, "/git/ref/heads/") && path != "/git/ref/heads/main":
 		sha, ok := f.refs[strings.TrimPrefix(path, "/git/ref/heads/")]
 		if !ok {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		enc.Encode(map[string]any{"object": map[string]string{"sha": sha}}) //nolint:errcheck
+		enc.Encode(map[string]any{"object": map[string]string{"sha": sha}})
 	case post && path == "/git/trees":
 		f.treeCalls++
 		files := map[string]string{}
-		for p, c := range f.trees[body["base_tree"].(string)] {
-			files[p] = c
-		}
+		maps.Copy(files, f.trees[body["base_tree"].(string)])
 		for _, e := range body["tree"].([]any) {
 			entry := e.(map[string]any)
 			f.tree = append(f.tree, entry)
@@ -364,24 +364,24 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		sha := "t" + strconv.Itoa(f.nextSHA)
 		f.trees[sha] = files
 		w.WriteHeader(http.StatusCreated)
-		enc.Encode(map[string]any{"sha": sha}) //nolint:errcheck
+		enc.Encode(map[string]any{"sha": sha})
 	case post && path == "/git/commits":
 		f.nextSHA++
 		sha := "c" + strconv.Itoa(f.nextSHA)
 		f.commitTree[sha] = body["tree"].(string)
 		f.commitMsgs[sha] = body["message"].(string)
 		w.WriteHeader(http.StatusCreated)
-		enc.Encode(map[string]any{"sha": sha}) //nolint:errcheck
+		enc.Encode(map[string]any{"sha": sha})
 	case post && path == "/git/refs":
 		ref := strings.TrimPrefix(body["ref"].(string), "refs/heads/")
 		if _, exists := f.refs[ref]; exists {
 			w.WriteHeader(http.StatusUnprocessableEntity)
-			enc.Encode(map[string]any{}) //nolint:errcheck
+			enc.Encode(map[string]any{})
 			return
 		}
 		f.refs[ref] = body["sha"].(string)
 		w.WriteHeader(http.StatusCreated)
-		enc.Encode(map[string]any{}) //nolint:errcheck
+		enc.Encode(map[string]any{})
 	case r.Method == http.MethodPatch && strings.HasPrefix(path, "/git/refs/heads/"):
 		branch := strings.TrimPrefix(path, "/git/refs/heads/")
 		sha := body["sha"].(string)
@@ -394,27 +394,27 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				it.headSHA = sha
 			}
 		}
-		enc.Encode(map[string]any{}) //nolint:errcheck
+		enc.Encode(map[string]any{})
 	case get && strings.HasSuffix(path, "/check-runs"):
 		sha := strings.TrimSuffix(strings.TrimPrefix(path, "/commits/"), "/check-runs")
 		runs := f.checkRuns[sha]
-		enc.Encode(map[string]any{"total_count": len(runs), "check_runs": append([]any{}, runs...)}) //nolint:errcheck
+		enc.Encode(map[string]any{"total_count": len(runs), "check_runs": append([]any{}, runs...)})
 	case get && strings.HasPrefix(path, "/commits/") && strings.HasSuffix(path, "/status"):
-		enc.Encode(map[string]any{"state": "success", "statuses": []any{}}) //nolint:errcheck
+		enc.Encode(map[string]any{"state": "success", "statuses": []any{}})
 	case get && strings.HasPrefix(path, "/actions/jobs/"):
 		id := strings.TrimSuffix(strings.TrimPrefix(path, "/actions/jobs/"), "/logs")
 		w.Header().Set("Content-Type", "text/plain")
-		w.Write([]byte(f.jobLogs[id])) //nolint:errcheck
+		w.Write([]byte(f.jobLogs[id]))
 	case post && strings.HasPrefix(path, "/actions/runs/"):
 		f.reruns++
 		w.WriteHeader(http.StatusCreated)
 	case get && strings.HasPrefix(path, "/pulls/") && strings.HasSuffix(path, "/files"):
-		enc.Encode([]any{map[string]any{"filename": e2eFilePath, "patch": "-    return user.getName();\n+    return user == null ? null : user.getName();"}}) //nolint:errcheck
+		enc.Encode([]any{map[string]any{"filename": e2eFilePath, "patch": "-    return user.getName();\n+    return user == null ? null : user.getName();"}})
 	case get && strings.HasPrefix(path, "/pulls/"):
 		n, _ := strconv.Atoi(strings.TrimPrefix(path, "/pulls/"))
 		for _, it := range f.items {
 			if it.isPR && it.number == n {
-				enc.Encode(f.itemJSON(it)) //nolint:errcheck
+				enc.Encode(f.itemJSON(it))
 				return
 			}
 		}
@@ -426,11 +426,11 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				it.body = body["body"].(string)
 			}
 		}
-		enc.Encode(map[string]any{}) //nolint:errcheck
+		enc.Encode(map[string]any{})
 	case post && strings.HasPrefix(path, "/issues/") && strings.HasSuffix(path, "/comments"):
 		f.comments = append(f.comments, body["body"].(string))
 		w.WriteHeader(http.StatusCreated)
-		enc.Encode(map[string]any{}) //nolint:errcheck
+		enc.Encode(map[string]any{})
 	case get && path == "/pulls":
 		head := strings.TrimPrefix(r.URL.Query().Get("head"), "o:")
 		out := []any{}
@@ -439,25 +439,25 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				out = append(out, f.itemJSON(it))
 			}
 		}
-		enc.Encode(out) //nolint:errcheck
+		enc.Encode(out)
 	case post && path == "/pulls":
 		head := body["head"].(string)
 		it := &ghItem{number: len(f.items) + 1, isPR: true, head: head, headSHA: f.refs[head], title: body["title"].(string),
 			body: body["body"].(string), open: true}
 		f.items = append(f.items, it)
 		w.WriteHeader(http.StatusCreated)
-		enc.Encode(f.itemJSON(it)) //nolint:errcheck
+		enc.Encode(f.itemJSON(it))
 		f.prOpened <- struct{}{}
 	case get && strings.HasPrefix(path, "/labels/"):
 		if !f.labels[strings.TrimPrefix(path, "/labels/")] {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		enc.Encode(map[string]any{}) //nolint:errcheck
+		enc.Encode(map[string]any{})
 	case post && path == "/labels":
 		f.labels[body["name"].(string)] = true
 		w.WriteHeader(http.StatusCreated)
-		enc.Encode(map[string]any{}) //nolint:errcheck
+		enc.Encode(map[string]any{})
 	case post && strings.HasPrefix(path, "/issues/") && strings.HasSuffix(path, "/labels"):
 		n, _ := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(path, "/issues/"), "/labels"))
 		for _, it := range f.items {
@@ -465,26 +465,23 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				it.labels = append(it.labels, stringsOf(body["labels"])...)
 			}
 		}
-		enc.Encode([]any{}) //nolint:errcheck
+		enc.Encode([]any{})
 	case get && path == "/issues":
 		out := []any{}
 		if r.URL.Query().Get("page") == "1" {
 			label := r.URL.Query().Get("labels")
 			for _, it := range f.items {
-				for _, l := range it.labels {
-					if l == label {
-						out = append(out, f.itemJSON(it))
-						break
-					}
+				if slices.Contains(it.labels, label) {
+					out = append(out, f.itemJSON(it))
 				}
 			}
 		}
-		enc.Encode(out) //nolint:errcheck
+		enc.Encode(out)
 	case get && strings.HasPrefix(path, "/issues/"):
 		n, _ := strconv.Atoi(strings.TrimPrefix(path, "/issues/"))
 		for _, it := range f.items {
 			if it.number == n {
-				enc.Encode(f.itemJSON(it)) //nolint:errcheck
+				enc.Encode(f.itemJSON(it))
 				return
 			}
 		}
@@ -494,7 +491,7 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			labels: stringsOf(body["labels"]), open: true}
 		f.items = append(f.items, it)
 		w.WriteHeader(http.StatusCreated)
-		enc.Encode(f.itemJSON(it)) //nolint:errcheck
+		enc.Encode(f.itemJSON(it))
 		f.issueOpened <- struct{}{}
 	default:
 		w.WriteHeader(http.StatusNotFound)

@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
 	"sort"
@@ -20,11 +21,13 @@ import (
 	"strings"
 	"time"
 
-	"tailfix/internal/domain"
-	"tailfix/internal/logparse"
-	"tailfix/internal/ports"
-	"tailfix/internal/resilience"
+	"github.com/MarioCroSite/tailfix/internal/domain"
+	"github.com/MarioCroSite/tailfix/internal/logparse"
+	"github.com/MarioCroSite/tailfix/internal/ports"
+	"github.com/MarioCroSite/tailfix/internal/resilience"
 )
+
+var _ ports.LogSource = (*Source)(nil)
 
 const (
 	defaultPageLimit = 1000
@@ -53,6 +56,7 @@ type Auth struct {
 	Tenant   string // X-Scope-OrgID, optional
 }
 
+// Config holds the connection and paging settings of one Loki source.
 type Config struct {
 	URL, Query   string
 	PollInterval time.Duration
@@ -67,6 +71,7 @@ type Config struct {
 	HTTPClient   *http.Client     // nil = 10 s timeout client
 }
 
+// Source polls one LogQL query.
 type Source struct {
 	cfg    Config
 	key    string
@@ -75,6 +80,7 @@ type Source struct {
 	now    func() time.Time
 }
 
+// New returns a source; nothing is read until Events is called.
 func New(cfg Config) *Source {
 	if cfg.PageLimit <= 0 {
 		cfg.PageLimit = defaultPageLimit
@@ -102,6 +108,8 @@ func SourceKey(url, query, tenant string) string {
 	return hex.EncodeToString(sum[:])[:16]
 }
 
+// Events starts polling and returns the stream of log events. It is closed when
+// ctx ends.
 func (s *Source) Events(ctx context.Context) (<-chan domain.LogEvent, error) {
 	if s.cfg.State == nil {
 		return nil, errors.New("loki: state store is required")
@@ -278,9 +286,43 @@ type entryMeta struct {
 // fetch returns the page's not-yet-seen lines in timestamp order, the raw entry
 // count, and the largest timestamp on the page.
 func (r *reader) fetch(ctx context.Context, startNs, endNs int64) ([]logparse.Line, int, int64, error) {
+	page, err := r.queryRange(ctx, startNs, endNs)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	var lines []logparse.Line
+	count := 0
+	var maxTs int64
+	for _, stream := range page.Data.Result {
+		key := streamKey(stream.Stream)
+		for _, v := range stream.Values {
+			if len(v) < 2 {
+				continue
+			}
+			count++
+			ts, text, ok := parseEntry(v)
+			if !ok {
+				continue
+			}
+			maxTs = max(maxTs, ts)
+			id := entryID(key, ts, text)
+			if _, dup := r.seen[id]; dup {
+				continue
+			}
+			r.seen[id] = ts
+			lines = append(lines, logparse.Line{Stream: key, Timestamp: time.Unix(0, ts), Text: text, Labels: entryLabels(stream.Stream, v)})
+		}
+	}
+	// Loki groups results by stream; several Loki streams can share one
+	// assembler key, so restore global time order before joining.
+	sort.SliceStable(lines, func(i, j int) bool { return lines[i].Timestamp.Before(lines[j].Timestamp) })
+	return lines, count, maxTs, nil
+}
+
+func (r *reader) queryRange(ctx context.Context, startNs, endNs int64) (lokiResponse, error) {
 	u, err := url.Parse(strings.TrimRight(r.cfg.URL, "/") + "/loki/api/v1/query_range")
 	if err != nil {
-		return nil, 0, 0, fmt.Errorf("parse loki url: %w", err)
+		return lokiResponse{}, fmt.Errorf("parse loki url: %w", err)
 	}
 	q := u.Query()
 	q.Set("query", r.cfg.Query)
@@ -292,68 +334,46 @@ func (r *reader) fetch(ctx context.Context, startNs, endNs int64) ([]logparse.Li
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		return nil, 0, 0, fmt.Errorf("build request: %w", err)
+		return lokiResponse{}, fmt.Errorf("build request: %w", err)
 	}
 	r.setHeaders(req)
 	resp, err := r.client.Do(req)
 	if err != nil {
-		return nil, 0, 0, fmt.Errorf("loki request: %w", err)
+		return lokiResponse{}, fmt.Errorf("loki request: %w", resilience.MarkOutage(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, 0, 0, resilience.NewHTTPError("loki query_range", resp)
+		return lokiResponse{}, resilience.NewHTTPError("loki query_range", resp)
 	}
-	var lr lokiResponse
-	if err := json.NewDecoder(resp.Body).Decode(&lr); err != nil {
-		return nil, 0, 0, fmt.Errorf("decode loki response: %w", err)
+	var page lokiResponse
+	if err := json.NewDecoder(resp.Body).Decode(&page); err != nil {
+		return lokiResponse{}, fmt.Errorf("decode loki response: %w", err)
 	}
+	return page, nil
+}
 
-	var lines []logparse.Line
-	count := 0
-	var maxTs int64
-	for _, stream := range lr.Data.Result {
-		key := streamKey(stream.Stream)
-		for _, v := range stream.Values {
-			if len(v) < 2 {
-				continue
-			}
-			count++
-			var tsStr, text string
-			if json.Unmarshal(v[0], &tsStr) != nil || json.Unmarshal(v[1], &text) != nil {
-				continue
-			}
-			ts, err := strconv.ParseInt(tsStr, 10, 64)
-			if err != nil {
-				continue
-			}
-			maxTs = max(maxTs, ts)
-			id := entryID(key, ts, text)
-			if _, dup := r.seen[id]; dup {
-				continue
-			}
-			r.seen[id] = ts
-			labels := make(map[string]string, len(stream.Stream))
-			for k, val := range stream.Stream {
-				labels[k] = val
-			}
-			if len(v) > 2 {
-				var meta entryMeta
-				if json.Unmarshal(v[2], &meta) == nil {
-					for k, val := range meta.StructuredMetadata {
-						labels[k] = val
-					}
-					for k, val := range meta.Parsed {
-						labels[k] = val
-					}
-				}
-			}
-			lines = append(lines, logparse.Line{Stream: key, Timestamp: time.Unix(0, ts), Text: text, Labels: labels})
-		}
+// parseEntry reads the timestamp and text of a [timestamp, line, metadata?] entry.
+func parseEntry(v []json.RawMessage) (ts int64, text string, ok bool) {
+	var tsStr string
+	if json.Unmarshal(v[0], &tsStr) != nil || json.Unmarshal(v[1], &text) != nil {
+		return 0, "", false
 	}
-	// Loki groups results by stream; several Loki streams can share one
-	// assembler key, so restore global time order before joining.
-	sort.SliceStable(lines, func(i, j int) bool { return lines[i].Timestamp.Before(lines[j].Timestamp) })
-	return lines, count, maxTs, nil
+	ts, err := strconv.ParseInt(tsStr, 10, 64)
+	return ts, text, err == nil
+}
+
+// entryLabels merges the stream's labels with the entry's own metadata.
+func entryLabels(stream map[string]string, v []json.RawMessage) map[string]string {
+	labels := maps.Clone(stream)
+	if labels == nil {
+		labels = map[string]string{}
+	}
+	var meta entryMeta
+	if len(v) > 2 && json.Unmarshal(v[2], &meta) == nil {
+		maps.Copy(labels, meta.StructuredMetadata)
+		maps.Copy(labels, meta.Parsed)
+	}
+	return labels
 }
 
 func (r *reader) setHeaders(req *http.Request) {

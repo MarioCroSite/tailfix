@@ -1,3 +1,4 @@
+// Package pipeline takes one incident from triage to a draft pull request or issue.
 package pipeline
 
 import (
@@ -8,12 +9,12 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"tailfix/internal/domain"
-	"tailfix/internal/ghtext"
-	"tailfix/internal/obs"
-	"tailfix/internal/patch"
-	"tailfix/internal/ports"
-	"tailfix/internal/resilience"
+	"github.com/MarioCroSite/tailfix/internal/domain"
+	"github.com/MarioCroSite/tailfix/internal/ghtext"
+	"github.com/MarioCroSite/tailfix/internal/obs"
+	"github.com/MarioCroSite/tailfix/internal/patch"
+	"github.com/MarioCroSite/tailfix/internal/ports"
+	"github.com/MarioCroSite/tailfix/internal/schema"
 )
 
 // Output budgets per stage. They are caps, not targets, and cover the model's
@@ -31,23 +32,16 @@ const (
 
 // Schemas are static — computed once at package init so the hot path pays no cost.
 var (
-	triageSchema   = mustSchema[domain.TriageResult]("TriageResult")
-	analysisSchema = mustSchema[domain.Analysis]("Analysis")
-	patchSchema    = mustSchema[domain.Patch]("Patch")
+	triageSchema   = schema.MustFor[domain.TriageResult]()
+	analysisSchema = schema.MustFor[domain.Analysis]()
+	patchSchema    = schema.MustFor[domain.Patch]()
 )
-
-func mustSchema[T any](name string) map[string]any {
-	s, err := ports.SchemaFor[T]()
-	if err != nil {
-		panic(fmt.Sprintf("tailfix: compute %s schema: %v", name, err))
-	}
-	return s
-}
 
 // ErrLLMUnavailable means a run ended before any LLM call succeeded because the
 // LLM was down or throttling: nothing was spent and it is worth trying soon.
 var ErrLLMUnavailable = errors.New("LLM unavailable")
 
+// Pipeline runs incidents against one repository.
 type Pipeline struct {
 	llm      ports.LLMProvider
 	target   ports.PRTarget
@@ -83,6 +77,7 @@ const (
 	issueSampleChars  = 4000
 )
 
+// Option configures a Pipeline.
 type Option func(*Pipeline)
 
 // WithFileFetcher lets the pipeline fetch affected files named by the analysis.
@@ -105,10 +100,12 @@ func WithIssueTracker(t ports.IssueTracker) Option {
 	return func(p *Pipeline) { p.issues = t }
 }
 
+// WithLogger replaces the default logger.
 func WithLogger(log *slog.Logger) Option {
 	return func(p *Pipeline) { p.log = log }
 }
 
+// New returns a pipeline; without options it opens no issues.
 func New(provider ports.LLMProvider, target ports.PRTarget, status ports.StatusReporter, opts ...Option) *Pipeline {
 	p := &Pipeline{
 		llm:      provider,
@@ -123,6 +120,8 @@ func New(provider ports.LLMProvider, target ports.PRTarget, status ports.StatusR
 	return p
 }
 
+// Run handles one incident. A run without a pull request is not an error; the
+// result says why.
 func (p *Pipeline) Run(ctx context.Context, inc domain.Incident, pub Publish) (Result, error) {
 	ctx = obs.WithFlowID(ctx, "flow-"+inc.ID)
 	log := obs.LoggerFrom(ctx, p.log)
@@ -132,7 +131,7 @@ func (p *Pipeline) Run(ctx context.Context, inc domain.Incident, pub Publish) (R
 
 	triage, err := p.triage(ctx, inc)
 	if err != nil {
-		if resilience.IsOutage(err) {
+		if ports.IsOutage(err) {
 			err = fmt.Errorf("%w: %w", ErrLLMUnavailable, err)
 		}
 		return Result{}, fmt.Errorf("triage: %w", err)

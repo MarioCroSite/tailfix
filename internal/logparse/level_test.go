@@ -3,8 +3,9 @@ package logparse_test
 import (
 	"testing"
 
+	"github.com/MarioCroSite/tailfix/internal/logparse"
+
 	"github.com/stretchr/testify/assert"
-	"tailfix/internal/logparse"
 )
 
 const (

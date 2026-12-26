@@ -8,13 +8,12 @@ import (
 	"strings"
 	"time"
 
-	"tailfix/internal/cilog"
-	"tailfix/internal/domain"
-	"tailfix/internal/ghtext"
-	"tailfix/internal/ports"
-	"tailfix/internal/repomap"
-	"tailfix/internal/resilience"
-	"tailfix/internal/sanitizer"
+	"github.com/MarioCroSite/tailfix/internal/cilog"
+	"github.com/MarioCroSite/tailfix/internal/domain"
+	"github.com/MarioCroSite/tailfix/internal/ghtext"
+	"github.com/MarioCroSite/tailfix/internal/ports"
+	"github.com/MarioCroSite/tailfix/internal/repomap"
+	"github.com/MarioCroSite/tailfix/internal/sanitizer"
 )
 
 const (
@@ -47,6 +46,7 @@ type Watcher struct {
 	log   *slog.Logger
 }
 
+// NewWatcher returns a watcher; nil now and log get defaults.
 func NewWatcher(host ports.CIHost, llm ports.LLMProvider, index func(context.Context) (*repomap.Index, error), cfg Config, now func() time.Time, log *slog.Logger) *Watcher {
 	if now == nil {
 		now = time.Now
@@ -65,7 +65,7 @@ func NewWatcher(host ports.CIHost, llm ports.LLMProvider, index func(context.Con
 func (w *Watcher) Visit(ctx context.Context, watch domain.CIWatch) (domain.CIWatch, error) {
 	askedLLM := false
 	updated, err := w.visit(ctx, watch, &askedLLM)
-	if err == nil || !askedLLM || resilience.IsOutage(err) {
+	if err == nil || !askedLLM || ports.IsOutage(err) {
 		return updated, err
 	}
 	updated.Failures++

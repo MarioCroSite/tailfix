@@ -1,3 +1,4 @@
+// Package anthropic asks Claude through the Anthropic Messages API.
 package anthropic
 
 import (
@@ -9,9 +10,11 @@ import (
 	"net/http"
 	"time"
 
-	"tailfix/internal/ports"
-	"tailfix/internal/resilience"
+	"github.com/MarioCroSite/tailfix/internal/ports"
+	"github.com/MarioCroSite/tailfix/internal/resilience"
 )
+
+var _ ports.LLMProvider = (*Provider)(nil)
 
 const (
 	defaultModel     = "claude-opus-5-5"
@@ -31,6 +34,7 @@ type Config struct {
 	Timeout time.Duration
 }
 
+// Provider implements ports.LLMProvider.
 type Provider struct {
 	apiKey   string
 	model    string
@@ -39,9 +43,10 @@ type Provider struct {
 	executor *resilience.Executor[ports.LLMResponse]
 }
 
+// New returns a provider; an API key is required.
 func New(cfg Config) (*Provider, error) {
 	if cfg.APIKey == "" {
-		return nil, fmt.Errorf("TAILFIX_ANTHROPIC_API_KEY is required")
+		return nil, errors.New("TAILFIX_ANTHROPIC_API_KEY is required")
 	}
 	if cfg.Model == "" {
 		cfg.Model = defaultModel
@@ -166,7 +171,7 @@ func (p *Provider) do(ctx context.Context, body any) (*http.Response, error) {
 
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("anthropic request: %w", err)
+		return nil, fmt.Errorf("anthropic request: %w", resilience.MarkOutage(err))
 	}
 	if resp.StatusCode != http.StatusOK {
 		defer resp.Body.Close()

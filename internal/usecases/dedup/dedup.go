@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"tailfix/internal/ports"
+	"github.com/MarioCroSite/tailfix/internal/ports"
 )
 
 // skipCacheTTL bounds GitHub calls while an error keeps recurring.
@@ -71,6 +71,7 @@ type cached struct {
 	expires time.Time
 }
 
+// NewChecker returns a checker for one repository; a nil now means time.Now.
 func NewChecker(t ports.IssueTracker, s ports.StateStore, repo, label, ignoreLabel string, now func() time.Time) *Checker {
 	if now == nil {
 		now = time.Now

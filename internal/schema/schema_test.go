@@ -1,11 +1,12 @@
-package ports_test
+package schema_test
 
 import (
 	"testing"
 
+	"github.com/MarioCroSite/tailfix/internal/schema"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"tailfix/internal/ports"
 )
 
 type sampleOutput struct {
@@ -13,11 +14,15 @@ type sampleOutput struct {
 	Severity   string `json:"severity"`
 }
 
-func TestSchemaForProducesProperties(t *testing.T) {
-	schema, err := ports.SchemaFor[sampleOutput]()
+func TestForProducesProperties(t *testing.T) {
+	got, err := schema.For[sampleOutput]()
 	require.NoError(t, err)
-	props, ok := schema["properties"].(map[string]any)
+	props, ok := got["properties"].(map[string]any)
 	require.True(t, ok, "expected properties map")
 	assert.Contains(t, props, "actionable")
 	assert.Contains(t, props, "severity")
+}
+
+func TestMustFor(t *testing.T) {
+	assert.Contains(t, schema.MustFor[sampleOutput](), "properties")
 }

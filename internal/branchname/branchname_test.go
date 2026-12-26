@@ -5,9 +5,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MarioCroSite/tailfix/internal/branchname"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"tailfix/internal/branchname"
 )
 
 var day = time.Date(2026, 10, 25, 21, 0, 0, 0, time.UTC)

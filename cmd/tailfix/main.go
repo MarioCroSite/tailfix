@@ -1,3 +1,4 @@
+// Command tailfix watches logs for errors and opens draft pull requests with fixes.
 package main
 
 import (
@@ -9,7 +10,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"tailfix/internal/app"
+	"github.com/MarioCroSite/tailfix/internal/app"
 )
 
 func main() {
@@ -23,7 +24,7 @@ func main() {
 	run := &cobra.Command{
 		Use:   "run",
 		Short: "Start the agent",
-		RunE: func(cmd *cobra.Command, args []string) error {
+		RunE: func(*cobra.Command, []string) error {
 			ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 			defer cancel()
 			return app.Run(ctx, cfgPath)

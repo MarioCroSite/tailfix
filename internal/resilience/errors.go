@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/MarioCroSite/tailfix/internal/ports"
+
 	"github.com/failsafe-go/failsafe-go/circuitbreaker"
 	"github.com/failsafe-go/failsafe-go/ratelimiter"
 	"github.com/failsafe-go/failsafe-go/timeout"
@@ -72,6 +74,15 @@ func (e *HTTPError) Error() string {
 	return fmt.Sprintf("%s returned %d", e.Op, e.StatusCode)
 }
 
+// Is lets a throttled or failing service match ports.ErrUnavailable.
+func (e *HTTPError) Is(target error) bool {
+	return target == ports.ErrUnavailable && e.transient()
+}
+
+func (e *HTTPError) transient() bool {
+	return e.StatusCode == http.StatusTooManyRequests || e.StatusCode >= http.StatusInternalServerError
+}
+
 // IsRetryable reports whether err is worth retrying: HTTP 429 and 5xx,
 // per-attempt timeouts, and transport errors. Everything else — other 4xx,
 // decode errors, truncated output — fails fast.
@@ -79,29 +90,39 @@ func IsRetryable(err error) bool {
 	if err == nil {
 		return false
 	}
-	var httpErr *HTTPError
-	if errors.As(err, &httpErr) {
-		return httpErr.StatusCode == 429 || httpErr.StatusCode >= 500
+	if httpErr, ok := errors.AsType[*HTTPError](err); ok {
+		return httpErr.transient()
 	}
 	if errors.Is(err, timeout.ErrExceeded) {
 		return true
 	}
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) {
+	if _, ok := errors.AsType[*url.Error](err); ok {
 		return !errors.Is(err, context.Canceled)
 	}
 	return false
 }
 
-// IsOutage reports an upstream that is unavailable or throttling. Unlike
-// other errors it passes by itself, and no answer was produced or billed.
-func IsOutage(err error) bool {
-	if errors.Is(err, circuitbreaker.ErrOpen) || errors.Is(err, ratelimiter.ErrExceeded) || errors.Is(err, context.Canceled) {
+// MarkOutage makes err match ports.ErrUnavailable when the upstream is
+// unavailable or throttling. The message and the wrapped errors stay the same.
+func MarkOutage(err error) error {
+	if errors.Is(err, ports.ErrUnavailable) || !isOutage(err) {
+		return err
+	}
+	return &outageError{err}
+}
+
+func isOutage(err error) bool {
+	if errors.Is(err, circuitbreaker.ErrOpen) || errors.Is(err, ratelimiter.ErrExceeded) {
 		return true
 	}
 	// A timeout is not an outage: the model may have been working until then.
 	return IsRetryable(err) && !IsTimeout(err)
 }
+
+type outageError struct{ err error }
+
+func (e *outageError) Error() string   { return e.err.Error() }
+func (e *outageError) Unwrap() []error { return []error{e.err, ports.ErrUnavailable} }
 
 // IsTimeout reports an attempt that ran out of time.
 func IsTimeout(err error) bool {

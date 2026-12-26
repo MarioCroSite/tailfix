@@ -8,8 +8,8 @@ import (
 	"sync"
 	"time"
 
-	"tailfix/internal/domain"
-	"tailfix/internal/ports"
+	"github.com/MarioCroSite/tailfix/internal/domain"
+	"github.com/MarioCroSite/tailfix/internal/ports"
 )
 
 // Store is a mutex-guarded in-memory state store.
@@ -36,6 +36,7 @@ type occurrence struct {
 	total       int64
 }
 
+// New returns an empty store.
 func New() *Store {
 	return &Store{
 		cursors: map[string]time.Time{}, locks: map[string]chan struct{}{},
@@ -45,6 +46,7 @@ func New() *Store {
 	}
 }
 
+// RecordItem remembers a PR or issue opened for a signature.
 func (s *Store) RecordItem(_ context.Context, repo, sig string, item domain.ItemRef) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -56,6 +58,7 @@ func (s *Store) RecordItem(_ context.Context, repo, sig string, item domain.Item
 	return nil
 }
 
+// Items returns the PRs and issues known for a signature.
 func (s *Store) Items(_ context.Context, repo, sig string) ([]domain.ItemRef, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -67,6 +70,7 @@ func (s *Store) Items(_ context.Context, repo, sig string) ([]domain.ItemRef, er
 	return out, nil
 }
 
+// SetBackoff stores how long a signature waits after a failed run.
 func (s *Store) SetBackoff(_ context.Context, repo, sig string, b domain.Backoff) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -74,6 +78,7 @@ func (s *Store) SetBackoff(_ context.Context, repo, sig string, b domain.Backoff
 	return nil
 }
 
+// Backoff returns the stored wait of a signature, if any.
 func (s *Store) Backoff(_ context.Context, repo, sig string) (domain.Backoff, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -81,6 +86,7 @@ func (s *Store) Backoff(_ context.Context, repo, sig string) (domain.Backoff, bo
 	return b, ok, nil
 }
 
+// RecordOccurrences adds to the occurrence count of a signature.
 func (s *Store) RecordOccurrences(_ context.Context, repo, sig string, n int, at time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -95,6 +101,7 @@ func (s *Store) RecordOccurrences(_ context.Context, repo, sig string, n int, at
 	return nil
 }
 
+// PruneOccurrences deletes counts older than the given time.
 func (s *Store) PruneOccurrences(_ context.Context, before time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -106,6 +113,7 @@ func (s *Store) PruneOccurrences(_ context.Context, before time.Time) error {
 	return nil
 }
 
+// TryLockSignature locks a signature without waiting; ok is false when it is taken.
 func (s *Store) TryLockSignature(_ context.Context, repo, sig string) (func(), bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -124,6 +132,7 @@ func (s *Store) TryLockSignature(_ context.Context, repo, sig string) (func(), b
 	}, true, nil
 }
 
+// LoadCursor returns how far a log source was read.
 func (s *Store) LoadCursor(_ context.Context, source string) (time.Time, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -131,6 +140,7 @@ func (s *Store) LoadCursor(_ context.Context, source string) (time.Time, bool, e
 	return c, ok, nil
 }
 
+// SaveCursor stores how far a log source was read.
 func (s *Store) SaveCursor(_ context.Context, source string, cursor time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -155,6 +165,7 @@ func (s *Store) AcquireSourceLock(ctx context.Context, source string) (ports.Sou
 	}
 }
 
+// Close releases what the store holds.
 func (s *Store) Close() error { return nil }
 
 type lock struct {
@@ -171,6 +182,7 @@ func cloneWatch(w domain.CIWatch) domain.CIWatch {
 	return w
 }
 
+// CreateWatchIfAbsent starts watching the CI of a PR; it reports false when a watch exists.
 func (s *Store) CreateWatchIfAbsent(_ context.Context, w domain.CIWatch) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -182,6 +194,7 @@ func (s *Store) CreateWatchIfAbsent(_ context.Context, w domain.CIWatch) (bool, 
 	return true, nil
 }
 
+// SaveWatch updates a CI watch.
 func (s *Store) SaveWatch(_ context.Context, w domain.CIWatch) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -189,6 +202,7 @@ func (s *Store) SaveWatch(_ context.Context, w domain.CIWatch) error {
 	return nil
 }
 
+// Watches lists the CI watches in a state.
 func (s *Store) Watches(_ context.Context, state string) ([]domain.CIWatch, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -207,6 +221,7 @@ func (s *Store) Watches(_ context.Context, state string) ([]domain.CIWatch, erro
 	return out, nil
 }
 
+// PruneWatches deletes finished watches older than the given time.
 func (s *Store) PruneWatches(_ context.Context, before time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

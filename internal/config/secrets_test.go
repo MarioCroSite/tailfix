@@ -5,9 +5,10 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/MarioCroSite/tailfix/internal/config"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"tailfix/internal/config"
 )
 
 func writeSecretFile(t *testing.T, content string) string {
@@ -51,7 +52,7 @@ func TestSecretBothSetIsError(t *testing.T) {
 func TestSecretUnset(t *testing.T) {
 	got, err := config.Secret("TAILFIX_TEST_SECRET_THAT_IS_NOT_SET")
 	require.NoError(t, err)
-	assert.Equal(t, "", got)
+	assert.Empty(t, got)
 }
 
 func TestSecretMissingFile(t *testing.T) {

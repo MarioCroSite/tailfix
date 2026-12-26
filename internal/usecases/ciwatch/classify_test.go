@@ -4,10 +4,11 @@ import (
 	"context"
 	"testing"
 
+	"github.com/MarioCroSite/tailfix/internal/ports"
+	"github.com/MarioCroSite/tailfix/internal/usecases/ciwatch"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"tailfix/internal/ports"
-	"tailfix/internal/usecases/ciwatch"
 )
 
 func failure(name, excerpt string) ciwatch.Failure {

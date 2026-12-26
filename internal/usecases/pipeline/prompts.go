@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"strings"
 
-	"tailfix/internal/domain"
-	"tailfix/internal/ports"
+	"github.com/MarioCroSite/tailfix/internal/domain"
+	"github.com/MarioCroSite/tailfix/internal/ports"
 )
 
 func triageRequest(inc domain.Incident) ports.LLMRequest {

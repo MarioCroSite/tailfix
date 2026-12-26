@@ -14,12 +14,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MarioCroSite/tailfix/internal/adapters/ingest/loki"
+	"github.com/MarioCroSite/tailfix/internal/adapters/state/memory"
+	"github.com/MarioCroSite/tailfix/internal/domain"
+	"github.com/MarioCroSite/tailfix/internal/ports"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"tailfix/internal/adapters/ingest/loki"
-	"tailfix/internal/adapters/state/memory"
-	"tailfix/internal/domain"
-	"tailfix/internal/ports"
 )
 
 // ── fake Loki ────────────────────────────────────────────────────────────────
@@ -46,6 +47,7 @@ type fakeLoki struct {
 }
 
 func newFakeLoki(t *testing.T) (*fakeLoki, *httptest.Server) {
+	t.Helper()
 	f := &fakeLoki{t: t}
 	srv := httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(srv.Close)
@@ -229,7 +231,7 @@ func TestSameTimestampFullPageDoesNotLoop(t *testing.T) {
 	cfg := baseConfig(srv.URL, c)
 	require.NoError(t, cfg.State.SaveCursor(context.Background(), source(cfg), base.Add(-time.Minute)))
 	same := base.Add(-30 * time.Second)
-	for i := 0; i < 1001; i++ {
+	for i := range 1001 {
 		f.add(entry{stream: map[string]string{"app": "x"}, ts: ns(same), line: fmt.Sprintf("dup %04d", i)})
 	}
 

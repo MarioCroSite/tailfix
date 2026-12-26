@@ -1,7 +1,9 @@
+// Package domain holds the types every layer shares. It depends on nothing else.
 package domain
 
 import "time"
 
+// Incident is a group of equal errors from one service.
 type Incident struct {
 	ID          string
 	Service     string

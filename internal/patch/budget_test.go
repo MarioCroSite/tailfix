@@ -4,8 +4,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/MarioCroSite/tailfix/internal/patch"
+
 	"github.com/stretchr/testify/assert"
-	"tailfix/internal/patch"
 )
 
 func TestBudget(t *testing.T) {

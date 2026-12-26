@@ -4,11 +4,12 @@ import (
 	"context"
 	"testing"
 
+	"github.com/MarioCroSite/tailfix/internal/domain"
+	"github.com/MarioCroSite/tailfix/internal/repomap"
+	"github.com/MarioCroSite/tailfix/internal/usecases/ciwatch"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"tailfix/internal/domain"
-	"tailfix/internal/repomap"
-	"tailfix/internal/usecases/ciwatch"
 )
 
 const (

@@ -13,8 +13,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"tailfix/internal/ports"
-	"tailfix/internal/resilience"
+	"github.com/MarioCroSite/tailfix/internal/ports"
+	"github.com/MarioCroSite/tailfix/internal/resilience"
 )
 
 // maxETagEntries bounds the conditional-request cache.
@@ -47,7 +47,7 @@ func (o *PROpener) getCached(ctx context.Context, op, u string, out any) error {
 	}
 	resp, err := o.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("github %s: %w", op, err)
+		return fmt.Errorf("github %s: %w", op, resilience.MarkOutage(err))
 	}
 	defer resp.Body.Close()
 	var body []byte
@@ -244,7 +244,7 @@ func (o *PROpener) JobLog(ctx context.Context, jobID int64) (string, error) {
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("github job log: %w", err)
+		return "", fmt.Errorf("github job log: %w", resilience.MarkOutage(err))
 	}
 	defer resp.Body.Close()
 	switch resp.StatusCode {

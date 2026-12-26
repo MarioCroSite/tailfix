@@ -5,7 +5,7 @@ import (
 	"go/token"
 	"path"
 
-	"tailfix/internal/domain"
+	"github.com/MarioCroSite/tailfix/internal/domain"
 )
 
 // Validate checks edits against the provided source files and returns the

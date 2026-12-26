@@ -6,8 +6,9 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/MarioCroSite/tailfix/internal/cilog"
+
 	"github.com/stretchr/testify/assert"
-	"tailfix/internal/cilog"
 )
 
 func lines(s string) []string { return strings.Split(strings.TrimRight(s, "\n"), "\n") }
@@ -19,7 +20,7 @@ func TestExcerptStripsANSIAndTimestamps(t *testing.T) {
 
 func TestExcerptWindowAroundFirstMarker(t *testing.T) {
 	var b strings.Builder
-	for i := 0; i < 1000; i++ {
+	for i := range 1000 {
 		if i == 600 {
 			b.WriteString("FAIL first failure\n")
 			continue
@@ -35,7 +36,7 @@ func TestExcerptWindowAroundFirstMarker(t *testing.T) {
 
 func TestExcerptFallsBackToTail(t *testing.T) {
 	var b strings.Builder
-	for i := 0; i < 1000; i++ {
+	for i := range 1000 {
 		fmt.Fprintf(&b, "line %04d\n", i)
 	}
 	got := lines(cilog.Excerpt(b.String()))
@@ -47,7 +48,7 @@ func TestExcerptFallsBackToTail(t *testing.T) {
 func TestExcerptCapsBytes(t *testing.T) {
 	long := strings.Repeat("x", 1000)
 	var b strings.Builder
-	for i := 0; i < 300; i++ {
+	for range 300 {
 		b.WriteString(long + "\n")
 	}
 	assert.LessOrEqual(t, len(cilog.Excerpt(b.String())), 32768)

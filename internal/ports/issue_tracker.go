@@ -4,7 +4,7 @@ import (
 	"context"
 	"time"
 
-	"tailfix/internal/domain"
+	"github.com/MarioCroSite/tailfix/internal/domain"
 )
 
 // TrackedItem is the current state of a tailfix PR or issue on GitHub.
@@ -16,6 +16,7 @@ type TrackedItem struct {
 	CreatedAt time.Time
 }
 
+// IssueRequest is an issue to open.
 type IssueRequest struct {
 	Title, Body string
 	Labels      []string

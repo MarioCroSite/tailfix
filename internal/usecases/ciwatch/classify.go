@@ -8,8 +8,9 @@ import (
 	"fmt"
 	"strings"
 
-	"tailfix/internal/cilog"
-	"tailfix/internal/ports"
+	"github.com/MarioCroSite/tailfix/internal/cilog"
+	"github.com/MarioCroSite/tailfix/internal/ports"
+	"github.com/MarioCroSite/tailfix/internal/schema"
 )
 
 // Output budgets; they include the model's thinking.
@@ -43,17 +44,9 @@ type suggestion struct {
 }
 
 var (
-	classifySchema = mustSchema[classification]()
-	suggestSchema  = mustSchema[suggestion]()
+	classifySchema = schema.MustFor[classification]()
+	suggestSchema  = schema.MustFor[suggestion]()
 )
-
-func mustSchema[T any]() map[string]any {
-	s, err := ports.SchemaFor[T]()
-	if err != nil {
-		panic(fmt.Sprintf("tailfix: compute schema: %v", err))
-	}
-	return s
-}
 
 // Classify decides per failure, in code first: a check that also fails on the
 // base branch, or shows infrastructure trouble, is not tailfix's. The rest go

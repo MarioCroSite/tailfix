@@ -1,19 +1,19 @@
-package obs_test
+package terminal_test
 
 import (
 	"bytes"
-	"strings"
 	"testing"
 	"time"
 
+	"github.com/MarioCroSite/tailfix/internal/adapters/status/terminal"
+	"github.com/MarioCroSite/tailfix/internal/domain"
+
 	"github.com/stretchr/testify/assert"
-	"tailfix/internal/domain"
-	"tailfix/internal/obs"
 )
 
-func TestStatusPrinterDetected(t *testing.T) {
+func TestReporterDetected(t *testing.T) {
 	var buf bytes.Buffer
-	sp := obs.NewStatusPrinterTo(&buf)
+	sp := terminal.New(&buf)
 	inc := domain.Incident{
 		ID:      "inc-1",
 		Service: "user-service",
@@ -25,43 +25,43 @@ func TestStatusPrinterDetected(t *testing.T) {
 	}
 	sp.Detected(inc)
 	out := buf.String()
-	assert.True(t, strings.Contains(out, "user-service"), "should mention service")
-	assert.True(t, strings.Contains(out, "75 occurrences"), "should mention occurrences")
-	assert.True(t, strings.Contains(out, "3f9a1c"), "should mention the signature")
+	assert.Contains(t, out, "user-service", "should mention service")
+	assert.Contains(t, out, "75 occurrences", "should mention occurrences")
+	assert.Contains(t, out, "3f9a1c", "should mention the signature")
 }
 
-func TestStatusPrinterPlanned(t *testing.T) {
+func TestReporterPlanned(t *testing.T) {
 	var buf bytes.Buffer
-	sp := obs.NewStatusPrinterTo(&buf)
+	sp := terminal.New(&buf)
 	sp.Planned("add null check in getUserById()")
 	assert.Contains(t, buf.String(), "add null check")
 }
 
-func TestStatusPrinterDone(t *testing.T) {
+func TestReporterDone(t *testing.T) {
 	var buf bytes.Buffer
-	sp := obs.NewStatusPrinterTo(&buf)
+	sp := terminal.New(&buf)
 	sp.Done("https://github.com/org/repo/pull/42")
 	assert.Contains(t, buf.String(), "https://github.com/org/repo/pull/42")
 }
 
-func TestStatusPrinterFixing(t *testing.T) {
+func TestReporterFixing(t *testing.T) {
 	var buf bytes.Buffer
-	sp := obs.NewStatusPrinterTo(&buf)
+	sp := terminal.New(&buf)
 	sp.Fixing()
 	assert.Contains(t, buf.String(), "fix")
 }
 
-func TestStatusPrinterSkipped(t *testing.T) {
+func TestReporterSkipped(t *testing.T) {
 	var buf bytes.Buffer
-	sp := obs.NewStatusPrinterTo(&buf)
+	sp := terminal.New(&buf)
 	sp.Skipped("inc-1", "not actionable")
 	out := buf.String()
 	assert.Contains(t, out, "inc-1")
 	assert.Contains(t, out, "not actionable")
 }
 
-func TestStatusPrinterNilWriter(t *testing.T) {
-	sp := obs.NewStatusPrinterTo(nil)
+func TestReporterNilWriter(t *testing.T) {
+	sp := terminal.New(nil)
 	assert.NotPanics(t, func() {
 		sp.Fixing()
 		sp.Done("https://example.com/pr/1")

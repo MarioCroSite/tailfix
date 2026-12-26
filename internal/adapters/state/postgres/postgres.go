@@ -16,10 +16,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MarioCroSite/tailfix/internal/domain"
+	"github.com/MarioCroSite/tailfix/internal/ports"
+
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"tailfix/internal/domain"
-	"tailfix/internal/ports"
 )
 
 //go:embed migrations/*.sql
@@ -72,7 +73,7 @@ func poolSize(dsn string, configured int32, longLived int) int32 {
 	if strings.Contains(dsn, "pool_max_conns") {
 		return configured
 	}
-	return max(configured, defaultMaxConns, int32(longLived+shortQueryConns))
+	return max(configured, defaultMaxConns, int32(longLived+shortQueryConns)) //nolint:gosec // a handful of config entries
 }
 
 type migration struct {
@@ -143,6 +144,7 @@ func (s *Store) applyMigration(ctx context.Context, m migration) error {
 	})
 }
 
+// LoadCursor returns how far a log source was read.
 func (s *Store) LoadCursor(ctx context.Context, source string) (time.Time, bool, error) {
 	var ns int64
 	err := s.pool.QueryRow(ctx, `SELECT cursor_ns FROM ingest_cursors WHERE source = $1`, source).Scan(&ns)
@@ -155,6 +157,7 @@ func (s *Store) LoadCursor(ctx context.Context, source string) (time.Time, bool,
 	return time.Unix(0, ns), true, nil
 }
 
+// SaveCursor stores how far a log source was read.
 func (s *Store) SaveCursor(ctx context.Context, source string, cursor time.Time) error {
 	_, err := s.pool.Exec(ctx, `INSERT INTO ingest_cursors (source, cursor_ns, updated_at) VALUES ($1, $2, now())
 		ON CONFLICT (source) DO UPDATE SET cursor_ns = EXCLUDED.cursor_ns, updated_at = now()`, source, cursor.UnixNano())
@@ -183,15 +186,19 @@ func (s *Store) AcquireSourceLock(ctx context.Context, source string) (ports.Sou
 	return &sourceLock{conn: conn, key: key}, nil
 }
 
+// Close releases what the store holds.
 func (s *Store) Close() error {
 	s.pool.Close()
 	return nil
 }
 
-func lockKey(source string) int64 {
+func lockKey(source string) int64 { return advisoryKey("tailfix:source:" + source) }
+
+// advisoryKey hashes name onto the 64-bit key space of advisory locks.
+func advisoryKey(name string) int64 {
 	h := fnv.New64a()
-	h.Write([]byte("tailfix:source:" + source))
-	return int64(h.Sum64())
+	h.Write([]byte(name))
+	return int64(h.Sum64()) //nolint:gosec // only the bits matter, not the sign
 }
 
 type sourceLock struct {
@@ -223,6 +230,7 @@ func (l *sourceLock) Release() {
 	l.conn.Release()
 }
 
+// RecordItem remembers a PR or issue opened for a signature.
 func (s *Store) RecordItem(ctx context.Context, repo, sig string, item domain.ItemRef) error {
 	_, err := s.pool.Exec(ctx, `INSERT INTO signature_items (repo, signature, number, url, is_pr) VALUES ($1, $2, $3, $4, $5)
 		ON CONFLICT (repo, signature, number) DO UPDATE SET url = EXCLUDED.url, is_pr = EXCLUDED.is_pr`,
@@ -233,6 +241,7 @@ func (s *Store) RecordItem(ctx context.Context, repo, sig string, item domain.It
 	return nil
 }
 
+// Items returns the PRs and issues known for a signature.
 func (s *Store) Items(ctx context.Context, repo, sig string) ([]domain.ItemRef, error) {
 	rows, err := s.pool.Query(ctx, `SELECT number, url, is_pr FROM signature_items
 		WHERE repo = $1 AND signature = $2 ORDER BY number`, repo, sig)
@@ -254,6 +263,7 @@ func (s *Store) Items(ctx context.Context, repo, sig string) ([]domain.ItemRef, 
 	return out, nil
 }
 
+// SetBackoff stores how long a signature waits after a failed run.
 func (s *Store) SetBackoff(ctx context.Context, repo, sig string, b domain.Backoff) error {
 	_, err := s.pool.Exec(ctx, `INSERT INTO signature_backoff (repo, signature, until_ns, failures) VALUES ($1, $2, $3, $4)
 		ON CONFLICT (repo, signature) DO UPDATE SET until_ns = EXCLUDED.until_ns, failures = EXCLUDED.failures`,
@@ -264,6 +274,7 @@ func (s *Store) SetBackoff(ctx context.Context, repo, sig string, b domain.Backo
 	return nil
 }
 
+// Backoff returns the stored wait of a signature, if any.
 func (s *Store) Backoff(ctx context.Context, repo, sig string) (domain.Backoff, bool, error) {
 	var ns int64
 	var failures int
@@ -277,6 +288,7 @@ func (s *Store) Backoff(ctx context.Context, repo, sig string) (domain.Backoff, 
 	return domain.Backoff{Until: time.Unix(0, ns), Failures: failures}, true, nil
 }
 
+// RecordOccurrences adds to the occurrence count of a signature.
 func (s *Store) RecordOccurrences(ctx context.Context, repo, sig string, n int, at time.Time) error {
 	_, err := s.pool.Exec(ctx, `INSERT INTO signature_occurrences (repo, signature, first_seen, last_seen, total)
 		VALUES ($1, $2, $3, $3, $4)
@@ -288,6 +300,7 @@ func (s *Store) RecordOccurrences(ctx context.Context, repo, sig string, n int, 
 	return nil
 }
 
+// PruneOccurrences deletes counts older than the given time.
 func (s *Store) PruneOccurrences(ctx context.Context, before time.Time) error {
 	if _, err := s.pool.Exec(ctx, `DELETE FROM signature_occurrences WHERE last_seen < $1`, before); err != nil {
 		return fmt.Errorf("postgres: prune occurrences: %w", err)
@@ -302,9 +315,7 @@ func (s *Store) TryLockSignature(ctx context.Context, repo, sig string) (func(),
 	if err != nil {
 		return nil, false, fmt.Errorf("postgres: acquire connection: %w", err)
 	}
-	h := fnv.New64a()
-	h.Write([]byte("tailfix:signature:" + repo + "\x00" + sig))
-	key := int64(h.Sum64())
+	key := advisoryKey("tailfix:signature:" + repo + "\x00" + sig)
 	var ok bool
 	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, key).Scan(&ok); err != nil {
 		_ = conn.Hijack().Close(context.Background())
@@ -337,6 +348,7 @@ func nullTime(t time.Time) any {
 	return t
 }
 
+// CreateWatchIfAbsent starts watching the CI of a PR; it reports false when a watch exists.
 func (s *Store) CreateWatchIfAbsent(ctx context.Context, w domain.CIWatch) (bool, error) {
 	args, err := watchArgs(w)
 	if err != nil {
@@ -350,6 +362,7 @@ func (s *Store) CreateWatchIfAbsent(ctx context.Context, w domain.CIWatch) (bool
 	return tag.RowsAffected() == 1, nil
 }
 
+// SaveWatch updates a CI watch.
 func (s *Store) SaveWatch(ctx context.Context, w domain.CIWatch) error {
 	args, err := watchArgs(w)
 	if err != nil {
@@ -368,6 +381,7 @@ func (s *Store) SaveWatch(ctx context.Context, w domain.CIWatch) error {
 	return nil
 }
 
+// Watches lists the CI watches in a state.
 func (s *Store) Watches(ctx context.Context, state string) ([]domain.CIWatch, error) {
 	rows, err := s.pool.Query(ctx, `SELECT `+watchColumns+` FROM ci_watches WHERE state = $1 ORDER BY repo, pr_number`, state)
 	if err != nil {
@@ -400,6 +414,7 @@ func (s *Store) Watches(ctx context.Context, state string) ([]domain.CIWatch, er
 	return out, nil
 }
 
+// PruneWatches deletes finished watches older than the given time.
 func (s *Store) PruneWatches(ctx context.Context, before time.Time) error {
 	if _, err := s.pool.Exec(ctx, `DELETE FROM ci_watches WHERE state <> $1 AND checked_at < $2`, domain.WatchWatching, before); err != nil {
 		return fmt.Errorf("postgres: prune watches: %w", err)

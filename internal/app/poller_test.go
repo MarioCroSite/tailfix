@@ -7,10 +7,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MarioCroSite/tailfix/internal/adapters/state/memory"
+	"github.com/MarioCroSite/tailfix/internal/domain"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"tailfix/internal/adapters/state/memory"
-	"tailfix/internal/domain"
 )
 
 type fakeVisitor struct {

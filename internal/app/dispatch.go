@@ -9,18 +9,17 @@ import (
 	"sync"
 	"time"
 
-	"tailfix/internal/branchname"
-	"tailfix/internal/config"
-	"tailfix/internal/domain"
-	"tailfix/internal/patch"
-	"tailfix/internal/ports"
-	"tailfix/internal/repomap"
-	"tailfix/internal/resilience"
-	"tailfix/internal/signature"
-	"tailfix/internal/usecases/ciwatch"
-	"tailfix/internal/usecases/dedup"
-	"tailfix/internal/usecases/detect"
-	"tailfix/internal/usecases/pipeline"
+	"github.com/MarioCroSite/tailfix/internal/branchname"
+	"github.com/MarioCroSite/tailfix/internal/config"
+	"github.com/MarioCroSite/tailfix/internal/domain"
+	"github.com/MarioCroSite/tailfix/internal/patch"
+	"github.com/MarioCroSite/tailfix/internal/ports"
+	"github.com/MarioCroSite/tailfix/internal/repomap"
+	"github.com/MarioCroSite/tailfix/internal/signature"
+	"github.com/MarioCroSite/tailfix/internal/usecases/ciwatch"
+	"github.com/MarioCroSite/tailfix/internal/usecases/dedup"
+	"github.com/MarioCroSite/tailfix/internal/usecases/detect"
+	"github.com/MarioCroSite/tailfix/internal/usecases/pipeline"
 )
 
 const (
@@ -42,8 +41,8 @@ const (
 
 // route is everything tailfix needs to act on one target repository.
 type route struct {
-	repo    string             // "owner/repo", or "default" when no SCM is configured
-	target  ports.PRTarget     //
+	repo    string // "owner/repo", or "default" when no SCM is configured
+	target  ports.PRTarget
 	fetcher ports.FileFetcher  // nil without SCM
 	tracker ports.IssueTracker // nil without SCM
 	index   *repomap.Cache     // nil without SCM → heuristic signatures
@@ -154,11 +153,9 @@ func (d *dispatcher) tick(ctx context.Context) {
 		if r == nil {
 			r = d.fallback
 		}
-		d.wg.Add(1)
-		go func() {
-			defer d.wg.Done()
+		d.wg.Go(func() {
 			d.process(ctx, r, inc)
-		}()
+		})
 	}
 }
 
@@ -277,7 +274,7 @@ func nextBackoff(previous domain.Backoff, err error, now time.Time) domain.Backo
 	switch {
 	case errors.Is(err, pipeline.ErrLLMUnavailable):
 		return domain.Backoff{Until: now.Add(unavailableBackoff), Failures: previous.Failures}
-	case resilience.IsOutage(err):
+	case ports.IsOutage(err):
 		return domain.Backoff{Until: now.Add(failureBackoff), Failures: previous.Failures}
 	}
 	wait := min(failureBackoff<<min(previous.Failures, 10), maxFailureBackoff)

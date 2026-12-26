@@ -2,9 +2,10 @@ package patch
 
 import (
 	"fmt"
+	"maps"
 	"strings"
 
-	"tailfix/internal/domain"
+	"github.com/MarioCroSite/tailfix/internal/domain"
 )
 
 // Apply applies edits in order, each against the result of the previous ones,
@@ -12,9 +13,7 @@ import (
 // missing from originals are reported as not found.
 func Apply(originals map[string]string, edits []domain.FileEdit) (map[string]string, []string) {
 	current := make(map[string]string, len(originals))
-	for p, c := range originals {
-		current[p] = c
-	}
+	maps.Copy(current, originals)
 
 	var diags []string
 	for _, e := range edits {

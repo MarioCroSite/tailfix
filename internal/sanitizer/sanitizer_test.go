@@ -3,8 +3,9 @@ package sanitizer_test
 import (
 	"testing"
 
+	"github.com/MarioCroSite/tailfix/internal/sanitizer"
+
 	"github.com/stretchr/testify/assert"
-	"tailfix/internal/sanitizer"
 )
 
 func TestRedact(t *testing.T) {

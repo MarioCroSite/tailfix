@@ -1,7 +1,8 @@
 package ports
 
-import "tailfix/internal/domain"
+import "github.com/MarioCroSite/tailfix/internal/domain"
 
+// StatusReporter tells a human what a run is doing.
 type StatusReporter interface {
 	Detected(inc domain.Incident)
 	Planned(plan string)

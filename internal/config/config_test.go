@@ -6,10 +6,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MarioCroSite/tailfix/internal/config"
+	"github.com/MarioCroSite/tailfix/internal/resilience"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"tailfix/internal/config"
-	"tailfix/internal/resilience"
 )
 
 func TestLoadValid(t *testing.T) {

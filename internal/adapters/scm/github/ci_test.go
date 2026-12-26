@@ -12,11 +12,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MarioCroSite/tailfix/internal/adapters/scm/github"
+	"github.com/MarioCroSite/tailfix/internal/ports"
+	"github.com/MarioCroSite/tailfix/internal/resilience"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"tailfix/internal/adapters/scm/github"
-	"tailfix/internal/ports"
-	"tailfix/internal/resilience"
 )
 
 // ciServer routes exact "METHOD path" keys to handlers and records requests.
@@ -27,6 +28,7 @@ type ciServer struct {
 }
 
 func newCIServer(t *testing.T, routes map[string]http.HandlerFunc) (*ciServer, *github.PROpener) {
+	t.Helper()
 	s := &ciServer{routes: routes}
 	ts := httptest.NewServer(s)
 	t.Cleanup(ts.Close)
@@ -48,7 +50,7 @@ func (s *ciServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func jsonReply(v any) http.HandlerFunc {
 	return func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(v) //nolint:errcheck
+		json.NewEncoder(w).Encode(v)
 	}
 }
 
@@ -143,7 +145,7 @@ func TestJobLogFollowsRedirect(t *testing.T) {
 	var authAtTarget string
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		authAtTarget = r.Header.Get("Authorization")
-		w.Write([]byte("line 1\nFAIL x\n")) //nolint:errcheck
+		w.Write([]byte("line 1\nFAIL x\n"))
 	}))
 	defer target.Close()
 	_, o := newCIServer(t, map[string]http.HandlerFunc{
@@ -193,7 +195,7 @@ var _ ports.CIHost = (*github.PROpener)(nil)
 
 func decodeBody(r *http.Request) map[string]any {
 	var body map[string]any
-	json.NewDecoder(r.Body).Decode(&body) //nolint:errcheck
+	json.NewDecoder(r.Body).Decode(&body)
 	return body
 }
 
@@ -215,7 +217,7 @@ func TestComment(t *testing.T) {
 		"POST /repos/o/r/issues/57/comments": func(w http.ResponseWriter, r *http.Request) {
 			got = decodeBody(r)
 			w.WriteHeader(http.StatusCreated)
-			w.Write([]byte("{}")) //nolint:errcheck
+			w.Write([]byte("{}"))
 		},
 	})
 	require.NoError(t, o.Comment(context.Background(), 57, "hello"))
@@ -227,7 +229,7 @@ func TestUpdatePRBody(t *testing.T) {
 	_, o := newCIServer(t, map[string]http.HandlerFunc{
 		"PATCH /repos/o/r/pulls/57": func(w http.ResponseWriter, r *http.Request) {
 			got = decodeBody(r)
-			w.Write([]byte("{}")) //nolint:errcheck
+			w.Write([]byte("{}"))
 		},
 	})
 	require.NoError(t, o.UpdatePRBody(context.Background(), 57, "new body"))
@@ -240,17 +242,17 @@ func pushRoutes(refStatus int, captured map[string]map[string]any) map[string]ht
 		"POST /repos/o/r/git/trees": func(w http.ResponseWriter, r *http.Request) {
 			captured["tree"] = decodeBody(r)
 			w.WriteHeader(http.StatusCreated)
-			w.Write([]byte(`{"sha":"t2"}`)) //nolint:errcheck
+			w.Write([]byte(`{"sha":"t2"}`))
 		},
 		"POST /repos/o/r/git/commits": func(w http.ResponseWriter, r *http.Request) {
 			captured["commit"] = decodeBody(r)
 			w.WriteHeader(http.StatusCreated)
-			w.Write([]byte(`{"sha":"c2"}`)) //nolint:errcheck
+			w.Write([]byte(`{"sha":"c2"}`))
 		},
 		"PATCH /repos/o/r/git/refs/heads/bug/x": func(w http.ResponseWriter, r *http.Request) {
 			captured["ref"] = decodeBody(r)
 			w.WriteHeader(refStatus)
-			w.Write([]byte("{}")) //nolint:errcheck
+			w.Write([]byte("{}"))
 		},
 	}
 }
@@ -315,7 +317,7 @@ func TestJobLogKeepsOnlyTheTail(t *testing.T) {
 	defer github.SetMaxJobLogBytes(1000)()
 	_, o := newCIServer(t, map[string]http.HandlerFunc{
 		"GET /repos/o/r/actions/jobs/9/logs": func(w http.ResponseWriter, _ *http.Request) {
-			w.Write([]byte(strings.Repeat("a", 5000) + "FAIL at the end")) //nolint:errcheck
+			w.Write([]byte(strings.Repeat("a", 5000) + "FAIL at the end"))
 		},
 	})
 	log, err := o.JobLog(context.Background(), 9)
@@ -396,7 +398,7 @@ func TestErrorsCarryGitHubMessage(t *testing.T) {
 	_, o := newCIServer(t, map[string]http.HandlerFunc{
 		"GET /repos/o/r/pulls/1/files": func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusForbidden)
-			w.Write([]byte(`{"message":"Resource not accessible by personal access token"}`)) //nolint:errcheck
+			w.Write([]byte(`{"message":"Resource not accessible by personal access token"}`))
 		},
 	})
 	_, err := o.PRFiles(context.Background(), 1)

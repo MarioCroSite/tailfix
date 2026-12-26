@@ -7,11 +7,13 @@ import (
 	"net/url"
 	"testing"
 
+	"github.com/MarioCroSite/tailfix/internal/ports"
+	"github.com/MarioCroSite/tailfix/internal/resilience"
+
 	"github.com/failsafe-go/failsafe-go/circuitbreaker"
 	"github.com/failsafe-go/failsafe-go/ratelimiter"
 	"github.com/failsafe-go/failsafe-go/timeout"
 	"github.com/stretchr/testify/assert"
-	"tailfix/internal/resilience"
 )
 
 func TestIsRetryable(t *testing.T) {
@@ -44,7 +46,7 @@ func TestHTTPErrorMessage(t *testing.T) {
 	assert.Equal(t, "github create ref returned 403", err.Error())
 }
 
-func TestIsOutage(t *testing.T) {
+func TestMarkOutage(t *testing.T) {
 	cases := []struct {
 		name string
 		err  error
@@ -64,6 +66,26 @@ func TestIsOutage(t *testing.T) {
 		{"nil", nil, false},
 	}
 	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) { assert.Equal(t, tc.want, resilience.IsOutage(tc.err)) })
+		t.Run(tc.name, func(t *testing.T) { assert.Equal(t, tc.want, ports.IsOutage(resilience.MarkOutage(tc.err))) })
 	}
+}
+
+func TestMarkOutageKeepsMessageAndCause(t *testing.T) {
+	cause := &url.Error{Op: "Post", URL: "u", Err: errors.New("connection refused")}
+	err := resilience.MarkOutage(fmt.Errorf("github: %w", cause))
+	assert.ErrorIs(t, err, cause)
+	assert.EqualError(t, err, "github: "+cause.Error())
+	assert.True(t, resilience.IsRetryable(err), "still retried")
+	assert.NoError(t, resilience.MarkOutage(nil))
+}
+
+func TestExecutorMarksOpenCircuit(t *testing.T) {
+	ex := resilience.NewExecutor[string](resilience.Config{
+		CircuitBreaker: resilience.CircuitBreakerConfig{Enabled: true, FailureThreshold: 1},
+	})
+	fail := func(context.Context) (string, error) { return "", &resilience.HTTPError{Op: "x", StatusCode: 500} }
+	_, _ = ex.Execute(context.Background(), fail)
+	_, err := ex.Execute(context.Background(), fail)
+	assert.ErrorIs(t, err, circuitbreaker.ErrOpen)
+	assert.ErrorIs(t, err, ports.ErrUnavailable)
 }

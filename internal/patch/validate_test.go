@@ -4,10 +4,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/MarioCroSite/tailfix/internal/domain"
+	"github.com/MarioCroSite/tailfix/internal/patch"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"tailfix/internal/domain"
-	"tailfix/internal/patch"
 )
 
 var javaFile = map[string]string{"src/A.java": "class A { String f(X x) { return x.get(); } }"}

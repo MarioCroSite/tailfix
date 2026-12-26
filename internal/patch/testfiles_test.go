@@ -4,9 +4,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/MarioCroSite/tailfix/internal/domain"
+	"github.com/MarioCroSite/tailfix/internal/patch"
+
 	"github.com/stretchr/testify/assert"
-	"tailfix/internal/domain"
-	"tailfix/internal/patch"
 )
 
 func TestIsTestFile(t *testing.T) {

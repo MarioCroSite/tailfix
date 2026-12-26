@@ -6,10 +6,10 @@ import (
 	"strings"
 	"testing"
 
-	"tailfix/internal/adapters/state/memory"
-	"tailfix/internal/adapters/state/statetest"
-	"tailfix/internal/domain"
-	"tailfix/internal/ports"
+	"github.com/MarioCroSite/tailfix/internal/adapters/state/memory"
+	"github.com/MarioCroSite/tailfix/internal/adapters/state/statetest"
+	"github.com/MarioCroSite/tailfix/internal/domain"
+	"github.com/MarioCroSite/tailfix/internal/ports"
 )
 
 func TestMemoryContract(t *testing.T) {

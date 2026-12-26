@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"tailfix/internal/ports"
+	"github.com/MarioCroSite/tailfix/internal/ports"
 )
 
 var vendoredSegments = map[string]bool{
@@ -30,7 +30,7 @@ func IsVendored(p string) bool {
 	if strings.Contains(p, "/pkg/mod/") || strings.HasPrefix(p, "pkg/mod/") {
 		return true
 	}
-	for _, seg := range strings.Split(p, "/") {
+	for seg := range strings.SplitSeq(p, "/") {
 		if vendoredSegments[seg] {
 			return true
 		}
@@ -101,7 +101,7 @@ func heuristic(p string) string {
 
 func segments(p string) []string {
 	var out []string
-	for _, s := range strings.Split(p, "/") {
+	for s := range strings.SplitSeq(p, "/") {
 		if s != "" && s != "." {
 			out = append(out, s)
 		}
@@ -140,6 +140,7 @@ type Cache struct {
 	lastErr     error
 }
 
+// NewCache returns a cache that re-reads the tree after ttl; a nil now means time.Now.
 func NewCache(tree ports.RepoTree, ttl time.Duration, now func() time.Time) *Cache {
 	if now == nil {
 		now = time.Now

@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"strings"
 
-	"tailfix/internal/domain"
-	"tailfix/internal/ports"
+	"github.com/MarioCroSite/tailfix/internal/domain"
+	"github.com/MarioCroSite/tailfix/internal/ports"
 )
 
 const classifySystem = `You are a CI triage agent. A draft pull request that fixes a production error has failing CI checks. Decide whether the failures are caused by the pull request's change.

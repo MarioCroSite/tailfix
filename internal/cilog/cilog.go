@@ -6,8 +6,8 @@ import (
 	"regexp"
 	"strings"
 
-	"tailfix/internal/sanitizer"
-	"tailfix/internal/stacktrace"
+	"github.com/MarioCroSite/tailfix/internal/sanitizer"
+	"github.com/MarioCroSite/tailfix/internal/stacktrace"
 )
 
 const (
@@ -100,7 +100,7 @@ func FilesMentioned(excerpt string) []string {
 		}
 		out = append(out, p)
 	}
-	for _, line := range strings.Split(excerpt, "\n") {
+	for line := range strings.SplitSeq(excerpt, "\n") {
 		if jvmFrameRe.MatchString(line) {
 			for _, f := range stacktrace.Parse("x\n" + line).Frames {
 				add(f.File)

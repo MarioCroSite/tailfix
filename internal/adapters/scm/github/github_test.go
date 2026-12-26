@@ -12,12 +12,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MarioCroSite/tailfix/internal/adapters/scm/github"
+	"github.com/MarioCroSite/tailfix/internal/domain"
+	"github.com/MarioCroSite/tailfix/internal/ports"
+	"github.com/MarioCroSite/tailfix/internal/resilience"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"tailfix/internal/adapters/scm/github"
-	"tailfix/internal/domain"
-	"tailfix/internal/ports"
-	"tailfix/internal/resilience"
 )
 
 // fakeGitHub implements the subset of the GitHub REST API tailfix uses.
@@ -60,7 +61,7 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	var body map[string]any
 	if r.Body != nil {
-		json.NewDecoder(r.Body).Decode(&body) //nolint:errcheck
+		json.NewDecoder(r.Body).Decode(&body)
 	}
 	enc := json.NewEncoder(w)
 	path := r.URL.Path
@@ -397,7 +398,7 @@ func TestFetchFileSuccess(t *testing.T) {
 		assert.Contains(t, r.URL.Path, "/contents/")
 		assert.Equal(t, "main", r.URL.Query().Get("ref"))
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]interface{}{
+		json.NewEncoder(w).Encode(map[string]any{
 			"content":  import64 + "\n",
 			"encoding": "base64",
 		})

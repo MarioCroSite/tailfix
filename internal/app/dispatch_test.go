@@ -10,21 +10,22 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MarioCroSite/tailfix/internal/adapters/state/memory"
+	"github.com/MarioCroSite/tailfix/internal/branchname"
+	"github.com/MarioCroSite/tailfix/internal/config"
+	"github.com/MarioCroSite/tailfix/internal/domain"
+	"github.com/MarioCroSite/tailfix/internal/patch"
+	"github.com/MarioCroSite/tailfix/internal/ports"
+	"github.com/MarioCroSite/tailfix/internal/repomap"
+	"github.com/MarioCroSite/tailfix/internal/resilience"
+	"github.com/MarioCroSite/tailfix/internal/signature"
+	"github.com/MarioCroSite/tailfix/internal/usecases/ciwatch"
+	"github.com/MarioCroSite/tailfix/internal/usecases/dedup"
+	"github.com/MarioCroSite/tailfix/internal/usecases/detect"
+	"github.com/MarioCroSite/tailfix/internal/usecases/pipeline"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"tailfix/internal/adapters/state/memory"
-	"tailfix/internal/branchname"
-	"tailfix/internal/config"
-	"tailfix/internal/domain"
-	"tailfix/internal/patch"
-	"tailfix/internal/ports"
-	"tailfix/internal/repomap"
-	"tailfix/internal/resilience"
-	"tailfix/internal/signature"
-	"tailfix/internal/usecases/ciwatch"
-	"tailfix/internal/usecases/dedup"
-	"tailfix/internal/usecases/detect"
-	"tailfix/internal/usecases/pipeline"
 )
 
 const (
@@ -212,7 +213,7 @@ func TestDispatcherDefersWhenTreeUnavailable(t *testing.T) {
 func TestDispatcherDeferredBufferBounded(t *testing.T) {
 	env := newDispatchEnv(t)
 	env.gh.setTreeErr(errors.New("github down"))
-	for i := 0; i < maxDeferred+10; i++ {
+	for range maxDeferred + 10 {
 		env.send(userTrace)
 	}
 	assert.Equal(t, maxDeferred, env.d.deferredLen())
@@ -278,7 +279,7 @@ func TestDispatcherBranchAttemptSuffix(t *testing.T) {
 }
 
 func TestPreviousHeader(t *testing.T) {
-	assert.Equal(t, "", previousHeader("PAY-1", nil))
+	assert.Empty(t, previousHeader("PAY-1", nil))
 	assert.Equal(t, "This error (PAY-1) occurred again after #4 was closed without merging.",
 		previousHeader("PAY-1", &ports.TrackedItem{Ref: domain.ItemRef{Number: 4, IsPR: true}}))
 	assert.Equal(t, "This error (PAY-1) occurred again after #5 was closed.",

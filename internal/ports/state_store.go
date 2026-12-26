@@ -4,7 +4,7 @@ import (
 	"context"
 	"time"
 
-	"tailfix/internal/domain"
+	"github.com/MarioCroSite/tailfix/internal/domain"
 )
 
 // StateStore keeps tailfix's own state across restarts. GitHub stays the source

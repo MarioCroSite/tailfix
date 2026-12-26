@@ -9,17 +9,19 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MarioCroSite/tailfix/internal/domain"
+	"github.com/MarioCroSite/tailfix/internal/ports"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"tailfix/internal/domain"
-	"tailfix/internal/ports"
 )
 
 // Run executes the contract against stores built by newStore. Source names are
 // unique per run so a shared database can be reused across runs.
 func Run(t *testing.T, newStore func(t *testing.T) ports.StateStore) {
+	t.Helper()
 	ctx := context.Background()
-	source := func(t *testing.T) string { return fmt.Sprintf("%s-%d", t.Name(), rand.Int64()) }
+	source := func(t *testing.T) string { return fmt.Sprintf("%s-%d", t.Name(), rand.Int64()) } //nolint:gosec // unique test names
 
 	t.Run("CursorNotFound", func(t *testing.T) {
 		s := newStore(t)

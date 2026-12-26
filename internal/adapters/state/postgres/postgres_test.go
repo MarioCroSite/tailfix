@@ -6,11 +6,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MarioCroSite/tailfix/internal/adapters/state/statetest"
+	"github.com/MarioCroSite/tailfix/internal/domain"
+	"github.com/MarioCroSite/tailfix/internal/ports"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"tailfix/internal/adapters/state/statetest"
-	"tailfix/internal/domain"
-	"tailfix/internal/ports"
 )
 
 func testDSN(t *testing.T) string {
@@ -88,7 +89,7 @@ func TestMigrationFilesOrderedAndNumbered(t *testing.T) {
 }
 
 func TestLockKeyStablePerSource(t *testing.T) {
-	assert.Equal(t, lockKey("a"), lockKey("a"))
+	assert.Equal(t, int64(-7591029414189680648), lockKey("a"), "changing the key would let old and new versions share a source")
 	assert.NotEqual(t, lockKey("a"), lockKey("b"))
 	assert.NotEqual(t, migrationLockKey, lockKey(""), "source locks never collide with the migration lock")
 }

@@ -3,8 +3,9 @@ package pipeline
 import (
 	"testing"
 
+	"github.com/MarioCroSite/tailfix/internal/domain"
+
 	"github.com/stretchr/testify/assert"
-	"tailfix/internal/domain"
 )
 
 func TestAnalysisRequestIncludesSourceWhenPresent(t *testing.T) {

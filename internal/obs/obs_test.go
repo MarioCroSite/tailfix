@@ -4,8 +4,9 @@ import (
 	"context"
 	"testing"
 
+	"github.com/MarioCroSite/tailfix/internal/obs"
+
 	"github.com/stretchr/testify/assert"
-	"tailfix/internal/obs"
 )
 
 func TestFlowIDRoundtrip(t *testing.T) {
@@ -14,7 +15,7 @@ func TestFlowIDRoundtrip(t *testing.T) {
 }
 
 func TestFlowIDMissing(t *testing.T) {
-	assert.Equal(t, "", obs.FlowIDFrom(context.Background()))
+	assert.Empty(t, obs.FlowIDFrom(context.Background()))
 }
 
 func TestLoggerFromAttachesFlowID(t *testing.T) {

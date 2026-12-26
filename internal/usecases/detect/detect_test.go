@@ -5,11 +5,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MarioCroSite/tailfix/internal/domain"
+	"github.com/MarioCroSite/tailfix/internal/signature"
+	"github.com/MarioCroSite/tailfix/internal/usecases/detect"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"tailfix/internal/domain"
-	"tailfix/internal/signature"
-	"tailfix/internal/usecases/detect"
 )
 
 var t0 = time.Date(2026, 10, 25, 21, 0, 0, 0, time.UTC)
@@ -107,7 +108,7 @@ func TestOccurrencesCountedWhileHeld(t *testing.T) {
 	s := sig("a")
 	d.Add(key(s), 1, s, event(t0, "x"))
 	require.Len(t, d.Due(t0.Add(30*time.Second)), 1)
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		d.Add(key(s), 1, s, event(t0.Add(time.Duration(40+i)*time.Second), "x"))
 	}
 	d.Release(key(s), time.Time{})
@@ -120,7 +121,7 @@ func TestOccurrencesCountedWhileHeld(t *testing.T) {
 func TestMaxEvents(t *testing.T) {
 	d := newDetector()
 	s := sig("a")
-	for i := 0; i < 25; i++ {
+	for i := range 25 {
 		d.Add(key(s), 1, s, event(t0.Add(time.Duration(i)*time.Second), fmt.Sprintf("e%02d", i)))
 	}
 	incs := d.Due(t0.Add(time.Minute))

@@ -8,7 +8,7 @@ const redacted = "[REDACTED]"
 
 // secretKey matches a key naming a secret, including prefixed and camelCase
 // forms such as DB_PASSWORD, AWS_SECRET_ACCESS_KEY and accessToken.
-const secretKey = `[\w.\-]*(?:password|passwd|pwd|passphrase|token|secret|credentials?|(?:api|private|access|secret)[_\-]?key)`
+const secretKey = `[\w.\-]*(?:password|passwd|pwd|passphrase|token|secret|credentials?|(?:api|private|access|secret)[_\-]?key)` //nolint:gosec // a pattern, not a credential
 
 type rule struct {
 	re   *regexp.Regexp

@@ -3,8 +3,9 @@ package ghtext_test
 import (
 	"testing"
 
+	"github.com/MarioCroSite/tailfix/internal/ghtext"
+
 	"github.com/stretchr/testify/assert"
-	"tailfix/internal/ghtext"
 )
 
 func TestNeutralizeMentions(t *testing.T) {

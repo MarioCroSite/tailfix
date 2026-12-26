@@ -6,8 +6,8 @@ import (
 	"errors"
 	"sync"
 
-	"tailfix/internal/domain"
-	"tailfix/internal/ports"
+	"github.com/MarioCroSite/tailfix/internal/domain"
+	"github.com/MarioCroSite/tailfix/internal/ports"
 )
 
 // scriptedLLM answers by schema name; Patch and CIClassification replies are

@@ -7,8 +7,8 @@ import (
 	"sync"
 	"time"
 
-	"tailfix/internal/domain"
-	"tailfix/internal/ports"
+	"github.com/MarioCroSite/tailfix/internal/domain"
+	"github.com/MarioCroSite/tailfix/internal/ports"
 )
 
 // visitor advances one CI watch (ciwatch.Watcher).
@@ -68,12 +68,10 @@ func (p *poller) tick(ctx context.Context) {
 		if busy {
 			continue
 		}
-		p.wg.Add(1)
-		go func() {
-			defer p.wg.Done()
+		p.wg.Go(func() {
 			defer func() { p.mu.Lock(); delete(p.inFlight, key); p.mu.Unlock() }()
 			p.visit(ctx, v, w)
-		}()
+		})
 	}
 }
 

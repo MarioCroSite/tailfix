@@ -8,14 +8,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MarioCroSite/tailfix/internal/domain"
+	"github.com/MarioCroSite/tailfix/internal/patch"
+	"github.com/MarioCroSite/tailfix/internal/ports"
+	"github.com/MarioCroSite/tailfix/internal/repomap"
+	"github.com/MarioCroSite/tailfix/internal/resilience"
+	"github.com/MarioCroSite/tailfix/internal/usecases/ciwatch"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"tailfix/internal/domain"
-	"tailfix/internal/patch"
-	"tailfix/internal/ports"
-	"tailfix/internal/repomap"
-	"tailfix/internal/resilience"
-	"tailfix/internal/usecases/ciwatch"
 )
 
 var t0 = time.Date(2026, 10, 25, 21, 5, 0, 0, time.UTC)
@@ -335,7 +336,7 @@ func TestVisitTruncatesLongCauseInCommitMessage(t *testing.T) {
 	require.Len(t, host.pushes, 1)
 	msg := host.pushes[0].message
 	cause := strings.TrimPrefix(msg, "fix(ci): tailfix attempt 1/3 — ")
-	assert.Equal(t, 60, len([]rune(cause)))
+	assert.Len(t, []rune(cause), 60)
 	assert.True(t, strings.HasSuffix(cause, "…"))
 }
 

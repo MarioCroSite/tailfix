@@ -1,3 +1,4 @@
+// Package github reads code from GitHub and opens pull requests and issues there.
 package github
 
 import (
@@ -5,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,9 +19,9 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"tailfix/internal/domain"
-	"tailfix/internal/ports"
-	"tailfix/internal/resilience"
+	"github.com/MarioCroSite/tailfix/internal/domain"
+	"github.com/MarioCroSite/tailfix/internal/ports"
+	"github.com/MarioCroSite/tailfix/internal/resilience"
 )
 
 // Config holds GitHub connection settings for a single repository.
@@ -51,12 +53,13 @@ type PROpener struct {
 	etags  map[string]cachedResponse // conditional GET cache, see getCached
 }
 
+// New returns a client for one repository; a token, owner and repo are required.
 func New(cfg Config) (*PROpener, error) {
 	if cfg.Token == "" {
-		return nil, fmt.Errorf("TAILFIX_GITHUB_TOKEN is required")
+		return nil, errors.New("TAILFIX_GITHUB_TOKEN is required")
 	}
 	if cfg.Owner == "" || cfg.Repo == "" {
-		return nil, fmt.Errorf("scm.owner and scm.repo are required")
+		return nil, errors.New("scm.owner and scm.repo are required")
 	}
 	if cfg.BaseBranch == "" {
 		cfg.BaseBranch = "main"
@@ -117,7 +120,7 @@ func (o *PROpener) doOpenDraftPR(ctx context.Context, cs domain.ChangeSet) (doma
 		}
 	}
 	if cs.Branch == "" {
-		return domain.ItemRef{}, fmt.Errorf("github: change set has no branch")
+		return domain.ItemRef{}, errors.New("github: change set has no branch")
 	}
 
 	if pr, labels, found, err := o.findOpenPR(ctx, cs.Branch); err != nil {
@@ -460,7 +463,7 @@ func (o *PROpener) doJSON(ctx context.Context, op, method, url string, body, out
 	o.setHeaders(req)
 	resp, err := o.client.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("github %s: %w", op, err)
+		return 0, fmt.Errorf("github %s: %w", op, resilience.MarkOutage(err))
 	}
 	defer resp.Body.Close()
 	if !slices.Contains(okStatuses, resp.StatusCode) {

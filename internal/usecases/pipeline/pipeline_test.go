@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -11,14 +12,15 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/MarioCroSite/tailfix/internal/adapters/status/terminal"
+	"github.com/MarioCroSite/tailfix/internal/domain"
+	"github.com/MarioCroSite/tailfix/internal/patch"
+	"github.com/MarioCroSite/tailfix/internal/ports"
+	"github.com/MarioCroSite/tailfix/internal/resilience"
+	"github.com/MarioCroSite/tailfix/internal/usecases/pipeline"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"tailfix/internal/domain"
-	"tailfix/internal/obs"
-	"tailfix/internal/patch"
-	"tailfix/internal/ports"
-	"tailfix/internal/resilience"
-	"tailfix/internal/usecases/pipeline"
 )
 
 type capturePRTarget struct {
@@ -158,7 +160,7 @@ func runWith(t *testing.T, llm ports.LLMProvider, inc domain.Incident, pub pipel
 	t.Helper()
 	target := &capturePRTarget{}
 	var out bytes.Buffer
-	res, err := pipeline.New(llm, target, obs.NewStatusPrinterTo(&out), opts...).Run(context.Background(), inc, pub)
+	res, err := pipeline.New(llm, target, terminal.New(&out), opts...).Run(context.Background(), inc, pub)
 	return target, out.String(), res, err
 }
 
@@ -340,7 +342,7 @@ func incidentWithEvents(n, size int) domain.Incident {
 	inc.Occurrences = 5
 	inc.Pattern = "NullPointerException: user is null"
 	inc.Events = nil
-	for i := 0; i < n; i++ {
+	for range n {
 		inc.Events = append(inc.Events, domain.LogEvent{Message: strings.Repeat("x", size)})
 	}
 	return inc
@@ -444,7 +446,7 @@ func TestNoIssueTrackerKeepsSkipBehaviour(t *testing.T) {
 type failingLLM struct{}
 
 func (failingLLM) Complete(context.Context, ports.LLMRequest) (ports.LLMResponse, error) {
-	return ports.LLMResponse{}, fmt.Errorf("503 overloaded")
+	return ports.LLMResponse{}, errors.New("503 overloaded")
 }
 
 func TestLLMErrorReturnsError(t *testing.T) {

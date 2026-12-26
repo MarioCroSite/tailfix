@@ -1,3 +1,4 @@
+// Package obs provides the logger and ties log lines of one run together.
 package obs
 
 import (
@@ -28,6 +29,7 @@ func LoggerFrom(ctx context.Context, base *slog.Logger) *slog.Logger {
 	return base
 }
 
+// NewLogger returns a JSON logger on stderr; stdout is left to status lines.
 func NewLogger() *slog.Logger {
 	return slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{
 		Level: slog.LevelInfo,

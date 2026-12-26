@@ -1,3 +1,5 @@
+// Package resilience adds retries, timeouts, rate limits and circuit breaking to calls
+// to outside services.
 package resilience
 
 import (
@@ -103,9 +105,10 @@ func (e *Executor[T]) Execute(ctx context.Context, fn func(context.Context) (T, 
 	if len(e.policies) == 0 {
 		return fn(ctx)
 	}
-	return failsafe.With(e.policies...).WithContext(ctx).GetWithExecution(func(exec failsafe.Execution[T]) (T, error) {
+	v, err := failsafe.With(e.policies...).WithContext(ctx).GetWithExecution(func(exec failsafe.Execution[T]) (T, error) {
 		return fn(exec.Context())
 	})
+	return v, MarkOutage(err)
 }
 
 // buildPolicies constructs the ordered slice of failsafe policies for type T.
@@ -133,7 +136,7 @@ func newRetry[T any](c RetryConfig) failsafe.Policy[T] {
 	}
 	b := retrypolicy.NewBuilder[T]().
 		WithMaxRetries(c.MaxRetries).
-		HandleIf(func(_ T, err error) bool { return IsRetryable(err) && !(c.SkipTimeouts && IsTimeout(err)) })
+		HandleIf(func(_ T, err error) bool { return IsRetryable(err) && (!c.SkipTimeouts || !IsTimeout(err)) })
 	if c.InitialDelay > 0 && c.MaxDelay >= c.InitialDelay {
 		factor := c.BackoffFactor
 		if factor <= 1 {

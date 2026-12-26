@@ -6,9 +6,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MarioCroSite/tailfix/internal/repomap"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"tailfix/internal/repomap"
 )
 
 func resolve(t *testing.T, ix *repomap.Index, p string) (string, bool) {
@@ -132,7 +133,7 @@ func TestCacheBacksOffAfterFailure(t *testing.T) {
 	tree := &fakeTree{err: errors.New("down")}
 	c := &clock{t: time.Unix(0, 0)}
 	cache := repomap.NewCache(tree, 10*time.Minute, c.now)
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		_, err := cache.Index(context.Background())
 		assert.Error(t, err)
 	}
@@ -150,7 +151,7 @@ func TestCacheStaleIndexDoesNotRetryEveryCall(t *testing.T) {
 	require.NoError(t, err)
 	tree.err = errors.New("down")
 	c.t = c.t.Add(11 * time.Minute)
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		ix, err := cache.Index(context.Background())
 		require.NoError(t, err)
 		require.NotNil(t, ix)

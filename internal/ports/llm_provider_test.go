@@ -3,9 +3,10 @@ package ports_test
 import (
 	"testing"
 
+	"github.com/MarioCroSite/tailfix/internal/ports"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"tailfix/internal/ports"
 )
 
 func TestDecodeStripsMarkdownFences(t *testing.T) {

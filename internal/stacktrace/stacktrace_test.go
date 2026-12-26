@@ -3,9 +3,10 @@ package stacktrace_test
 import (
 	"testing"
 
+	"github.com/MarioCroSite/tailfix/internal/stacktrace"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"tailfix/internal/stacktrace"
 )
 
 func TestParseJava(t *testing.T) {
@@ -111,7 +112,7 @@ func TestParseGoPanic(t *testing.T) {
 
 func TestParseNoTrace(t *testing.T) {
 	tr := stacktrace.Parse("ERROR db: connection refused")
-	assert.Equal(t, "", tr.ErrorType)
+	assert.Empty(t, tr.ErrorType)
 	assert.Empty(t, tr.Frames)
 
 	tr = stacktrace.Parse("ERROR com.acme.X - java.sql.SQLException: timeout")

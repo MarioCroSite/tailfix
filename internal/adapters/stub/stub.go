@@ -1,16 +1,20 @@
+// Package stub holds adapters without outside effects, for trying tailfix without keys.
 package stub
 
 import (
 	"context"
 	"strings"
 
-	"tailfix/internal/ports"
+	"github.com/MarioCroSite/tailfix/internal/ports"
 )
 
+// Stub is an LLM that returns fixed answers (llm.kind: stub).
 type Stub struct{}
 
+// New returns a Stub.
 func New() *Stub { return &Stub{} }
 
+// Complete returns the canned answer for the stage named in the system prompt.
 func (s *Stub) Complete(_ context.Context, req ports.LLMRequest) (ports.LLMResponse, error) {
 	sys := strings.ToLower(req.System)
 	switch {

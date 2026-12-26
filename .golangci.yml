@@ -1,0 +1,80 @@
+version: "2"
+
+linters:
+  # The standard set (errcheck, govet, ineffassign, staticcheck, unused) plus:
+  enable:
+    - bodyclose
+    - copyloopvar
+    - errname
+    - errorlint
+    - gocognit
+    - gosec
+    - misspell
+    - modernize
+    - nilerr
+    - noctx
+    - nolintlint
+    - perfsprint
+    - revive
+    - rowserrcheck
+    - sqlclosecheck
+    - testifylint
+    - thelper
+    - unconvert
+    - unparam
+    - usestdlibvars
+  settings:
+    errcheck:
+      exclude-functions:
+        - (io.Closer).Close
+        - (io.ReadCloser).Close
+        - (*os.File).Close
+    gocognit:
+      min-complexity: 30
+    gosec:
+      excludes:
+        - G104 # unchecked errors: errcheck covers them
+        - G304 # the config and secret file paths come from the operator
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+    revive:
+      rules:
+        - name: blank-imports
+        - name: context-as-argument
+        - name: error-naming
+        - name: error-return
+        - name: error-strings
+        - name: exported
+        - name: indent-error-flow
+        - name: package-comments
+        - name: receiver-naming
+        - name: redefines-builtin-id
+        - name: superfluous-else
+        - name: unused-parameter
+        - name: var-naming
+    testifylint:
+      disable: [require-error]
+    thelper:
+      test:
+        begin: false
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters: [bodyclose, errcheck, gocognit, gosec, noctx, unparam]
+      - path: _test\.go
+        text: "^(exported|package-comments|unused-parameter)"
+        linters: [revive]
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - github.com/MarioCroSite/tailfix
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

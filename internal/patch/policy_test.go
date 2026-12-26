@@ -3,8 +3,9 @@ package patch_test
 import (
 	"testing"
 
+	"github.com/MarioCroSite/tailfix/internal/patch"
+
 	"github.com/stretchr/testify/assert"
-	"tailfix/internal/patch"
 )
 
 func TestCheckPath(t *testing.T) {

@@ -3,18 +3,18 @@ package anthropic_test
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/MarioCroSite/tailfix/internal/adapters/llm/anthropic"
+	"github.com/MarioCroSite/tailfix/internal/ports"
+	"github.com/MarioCroSite/tailfix/internal/resilience"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"tailfix/internal/adapters/llm/anthropic"
-	"tailfix/internal/ports"
-	"tailfix/internal/resilience"
 )
 
 func newProvider(t *testing.T, key, baseURL string) *anthropic.Provider {
@@ -26,7 +26,7 @@ func newProvider(t *testing.T, key, baseURL string) *anthropic.Provider {
 
 func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(v) //nolint:errcheck
+	json.NewEncoder(w).Encode(v)
 }
 
 func structuredReply(stopReason string) map[string]any {
@@ -49,7 +49,7 @@ func TestCompleteSendsMaxTokens(t *testing.T) {
 	for _, tc := range cases {
 		var body map[string]any
 		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+			assert.NoError(t, json.NewDecoder(r.Body).Decode(&body))
 			writeJSON(w, structuredReply("end_turn"))
 		}))
 		_, err := newProvider(t, "k", ts.URL).Complete(context.Background(), ports.LLMRequest{
@@ -57,7 +57,7 @@ func TestCompleteSendsMaxTokens(t *testing.T) {
 		})
 		ts.Close()
 		require.NoError(t, err)
-		assert.Equal(t, tc.want, body["max_tokens"])
+		assert.InDelta(t, tc.want, body["max_tokens"], 0)
 	}
 }
 
@@ -98,7 +98,7 @@ func TestCompleteHTTPErrorIsTyped(t *testing.T) {
 		_, err := newProvider(t, "k", ts.URL).Complete(context.Background(), ports.LLMRequest{User: "x"})
 		ts.Close()
 		var httpErr *resilience.HTTPError
-		require.True(t, errors.As(err, &httpErr))
+		require.ErrorAs(t, err, &httpErr)
 		assert.Equal(t, tc.status, httpErr.StatusCode)
 		assert.Equal(t, tc.retryable, resilience.IsRetryable(err))
 	}
@@ -143,8 +143,8 @@ func TestCompleteReturnsContent(t *testing.T) {
 		assert.Equal(t, "application/json", r.Header.Get("content-type"))
 
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"content": []map[string]interface{}{
+		json.NewEncoder(w).Encode(map[string]any{
+			"content": []map[string]any{
 				{"type": "text", "text": `{"actionable":true,"severity":"high","summary":"test"}`},
 			},
 		})
@@ -175,7 +175,7 @@ func TestCompleteReturnsErrorOnHTTPFailure(t *testing.T) {
 func TestCompleteErrorsOnEmptyContent(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]interface{}{"content": []interface{}{}})
+		json.NewEncoder(w).Encode(map[string]any{"content": []any{}})
 	}))
 	defer ts.Close()
 
@@ -194,7 +194,7 @@ func TestNewRequiresAPIKey(t *testing.T) {
 func TestNewDefaultsModel(t *testing.T) {
 	var body map[string]any
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		assert.NoError(t, json.NewDecoder(r.Body).Decode(&body))
 		writeJSON(w, map[string]any{"content": []map[string]any{{"type": "text", "text": "ok"}}})
 	}))
 	defer ts.Close()
@@ -209,7 +209,7 @@ func TestNewDefaultsModel(t *testing.T) {
 func TestCompleteStructuredUsesOutputConfig(t *testing.T) {
 	var body map[string]any
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		assert.NoError(t, json.NewDecoder(r.Body).Decode(&body))
 		writeJSON(w, structuredReply("end_turn"))
 	}))
 	defer ts.Close()

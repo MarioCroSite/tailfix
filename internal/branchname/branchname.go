@@ -98,7 +98,7 @@ func checkRef(name string) error {
 		strings.HasSuffix(name, "."), strings.HasSuffix(name, ".lock"):
 		return errors.New("starts with - or /, or ends with /, . or .lock")
 	}
-	for _, part := range strings.Split(name, "/") {
+	for part := range strings.SplitSeq(name, "/") {
 		if strings.HasPrefix(part, ".") || strings.HasSuffix(part, ".lock") {
 			return errors.New("a path component starts with . or ends with .lock")
 		}

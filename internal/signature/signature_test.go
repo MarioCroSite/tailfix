@@ -1,14 +1,14 @@
 package signature_test
 
 import (
-	"regexp"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/MarioCroSite/tailfix/internal/repomap"
+	"github.com/MarioCroSite/tailfix/internal/signature"
+
 	"github.com/stretchr/testify/assert"
-	"tailfix/internal/repomap"
-	"tailfix/internal/signature"
 )
 
 func TestNormalize(t *testing.T) {
@@ -101,7 +101,7 @@ func TestSlug(t *testing.T) {
 
 func TestKeyFormat(t *testing.T) {
 	s := signature.Compute("svc", npeUser, javaIndex)
-	assert.Regexp(t, regexp.MustCompile(`^[0-9a-f]{16}$`), s.Key)
+	assert.Regexp(t, `^[0-9a-f]{16}$`, s.Key)
 	assert.Equal(t, s.Key[:6], s.Short)
 }
 

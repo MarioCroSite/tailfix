@@ -8,8 +8,8 @@ import (
 	"sync"
 	"time"
 
-	"tailfix/internal/domain"
-	"tailfix/internal/signature"
+	"github.com/MarioCroSite/tailfix/internal/domain"
+	"github.com/MarioCroSite/tailfix/internal/signature"
 )
 
 const (
@@ -19,6 +19,7 @@ const (
 	maxWindowEvents = 1000
 )
 
+// Config says how long errors are counted and collected.
 type Config struct {
 	Window     time.Duration // per-signature sliding window
 	CollectFor time.Duration // delay between reaching the threshold and firing
@@ -49,6 +50,7 @@ type Detector struct {
 	keys map[Key]*state
 }
 
+// New returns an empty detector.
 func New(cfg Config) *Detector {
 	if cfg.MaxEvents <= 0 {
 		cfg.MaxEvents = defaultMaxEvents

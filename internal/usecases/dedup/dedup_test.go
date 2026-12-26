@@ -6,12 +6,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MarioCroSite/tailfix/internal/adapters/state/memory"
+	"github.com/MarioCroSite/tailfix/internal/domain"
+	"github.com/MarioCroSite/tailfix/internal/ports"
+	"github.com/MarioCroSite/tailfix/internal/usecases/dedup"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"tailfix/internal/adapters/state/memory"
-	"tailfix/internal/domain"
-	"tailfix/internal/ports"
-	"tailfix/internal/usecases/dedup"
 )
 
 func pr(n int, open, merged bool, labels ...string) ports.TrackedItem {

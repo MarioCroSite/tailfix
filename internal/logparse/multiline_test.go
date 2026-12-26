@@ -5,9 +5,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MarioCroSite/tailfix/internal/logparse"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"tailfix/internal/logparse"
 )
 
 var t0 = time.Unix(1700000000, 0)
@@ -116,7 +117,7 @@ func TestAssemblerStreamsDoNotMix(t *testing.T) {
 
 func TestAssemblerMaxLines(t *testing.T) {
 	lines := []string{"ERROR boom"}
-	for i := 0; i < 600; i++ {
+	for range 600 {
 		lines = append(lines, "\tat x.X.y(X.java:1)")
 	}
 	a := newAssembler()

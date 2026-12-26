@@ -4,7 +4,7 @@ import (
 	"path"
 	"strings"
 
-	"tailfix/internal/domain"
+	"github.com/MarioCroSite/tailfix/internal/domain"
 )
 
 // testDirs mark a path as test code wherever they appear.
@@ -84,7 +84,7 @@ func checkTestEdit(content string, e domain.FileEdit) string {
 			return e.Path + ": added test code disables tests (" + c + ")"
 		}
 	}
-	for _, line := range strings.Split(added, "\n") {
+	for line := range strings.SplitSeq(added, "\n") {
 		if t := strings.TrimSpace(line); t == "return" || t == "return;" {
 			return e.Path + ": added test code would end a test early (bare return)"
 		}

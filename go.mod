@@ -1,4 +1,4 @@
-module tailfix
+module github.com/MarioCroSite/tailfix
 
 go 1.27.5
 
