@@ -451,3 +451,80 @@ func TestChecksDoNotMistakeARateLimitForMissingAccess(t *testing.T) {
 	_, err := o.Checks(context.Background(), "h1")
 	assert.Error(t, err, "CI must not be reported as passed")
 }
+
+// noChecksAccess is GitHub's answer to every fine-grained token: they cannot be
+// given access to the Checks API.
+func noChecksAccess(w http.ResponseWriter, _ *http.Request) {
+	w.WriteHeader(http.StatusForbidden)
+	w.Write([]byte(`{"message":"Resource not accessible by personal access token"}`))
+}
+
+func TestChecksFallBackToActionsJobs(t *testing.T) {
+	_, o := newCIServer(t, map[string]http.HandlerFunc{
+		"GET /repos/o/r/commits/h1/check-runs": noChecksAccess,
+		"GET /repos/o/r/actions/runs": func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, "h1", r.URL.Query().Get("head_sha"))
+			jsonReply(map[string]any{"total_count": 3, "workflow_runs": []any{
+				map[string]any{"id": 77, "name": "ci", "status": "completed", "conclusion": "failure"},
+				map[string]any{"id": 78, "name": "deploy", "status": "in_progress", "conclusion": nil},
+				map[string]any{"id": 79, "name": "broken.yml", "status": "completed", "conclusion": "startup_failure"},
+			}})(w, r)
+		},
+		"GET /repos/o/r/actions/runs/77/jobs": jsonReply(map[string]any{"total_count": 1, "jobs": []any{
+			map[string]any{"id": 88, "name": "test", "status": "completed", "conclusion": "failure"},
+		}}),
+		"GET /repos/o/r/actions/runs/78/jobs": jsonReply(map[string]any{"total_count": 1, "jobs": []any{
+			map[string]any{"id": 89, "name": "build", "status": "queued", "conclusion": nil},
+		}}),
+		"GET /repos/o/r/actions/runs/79/jobs": jsonReply(map[string]any{"total_count": 0, "jobs": []any{}}),
+		"GET /repos/o/r/commits/h1/status": jsonReply(map[string]any{"statuses": []any{
+			map[string]any{"context": "jenkins", "state": "success"},
+		}}),
+	})
+	checks, err := o.Checks(context.Background(), "h1")
+	require.NoError(t, err)
+	assert.Equal(t, []ports.CheckResult{
+		{Name: "test", Completed: true, Conclusion: "failure", Actions: true, JobID: 88, RunID: 77},
+		{Name: "build", Actions: true, JobID: 89, RunID: 78},
+		{Name: "broken.yml", Completed: true, Conclusion: "startup_failure"},
+		{Name: "jenkins", Completed: true, Conclusion: "success"},
+		{Name: "deploy"},
+	}, checks)
+}
+
+func TestChecksPaginateActionsJobs(t *testing.T) {
+	_, o := newCIServer(t, map[string]http.HandlerFunc{
+		"GET /repos/o/r/commits/h1/check-runs": noChecksAccess,
+		"GET /repos/o/r/actions/runs": jsonReply(map[string]any{"workflow_runs": []any{
+			map[string]any{"id": 77, "name": "ci", "status": "completed", "conclusion": "failure"},
+		}}),
+		"GET /repos/o/r/actions/runs/77/jobs": func(w http.ResponseWriter, r *http.Request) {
+			n, conclusion := 100, "success"
+			if r.URL.Query().Get("page") == "2" {
+				n, conclusion = 1, "failure"
+			}
+			jobs := make([]any, n)
+			for i := range jobs {
+				jobs[i] = map[string]any{"id": i + 1, "name": fmt.Sprintf("j%d", i), "status": "completed", "conclusion": conclusion}
+			}
+			jsonReply(map[string]any{"total_count": 101, "jobs": jobs})(w, r)
+		},
+		"GET /repos/o/r/commits/h1/status": jsonReply(map[string]any{"statuses": []any{}}),
+	})
+	checks, err := o.Checks(context.Background(), "h1")
+	require.NoError(t, err)
+	require.Len(t, checks, 101)
+	assert.Equal(t, "failure", checks[100].Conclusion)
+}
+
+// Without any access to CI, "no checks" would be read as "nothing to wait for".
+func TestChecksFailWithoutChecksAndActionsAccess(t *testing.T) {
+	_, o := newCIServer(t, map[string]http.HandlerFunc{
+		"GET /repos/o/r/commits/h1/check-runs": noChecksAccess,
+		"GET /repos/o/r/actions/runs":          noChecksAccess,
+		"GET /repos/o/r/commits/h1/status":     jsonReply(map[string]any{"statuses": []any{}}),
+	})
+	_, err := o.Checks(context.Background(), "h1")
+	assert.ErrorContains(t, err, "403")
+	assert.ErrorContains(t, err, "Actions")
+}

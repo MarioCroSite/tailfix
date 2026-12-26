@@ -117,7 +117,7 @@ func (d *dispatcher) handle(ctx context.Context, e domain.LogEvent, fromDefault 
 		}
 	}
 	sig := signature.Compute(e.Service, e.Message, ix)
-	d.det.Add(detect.Key{Repo: r.repo, Signature: sig.Key}, d.minOcc(e.Service), sig, e)
+	d.det.Add(detect.Key{Repo: r.repo, Signature: sig.Key}, d.minOcc(e.Service), sig, e, d.now())
 }
 
 func (d *dispatcher) deferEvent(e domain.LogEvent, cause error) {

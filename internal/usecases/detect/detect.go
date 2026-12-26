@@ -58,9 +58,11 @@ func New(cfg Config) *Detector {
 	return &Detector{cfg: cfg, keys: map[Key]*state{}}
 }
 
-// Add records an error event. Once minOccurrences events of k fall within
-// the window, k fires CollectFor later unless it is held or suppressed.
-func (d *Detector) Add(k Key, minOccurrences int, sig signature.Signature, e domain.LogEvent) {
+// Add records an error event that arrived at now. Once minOccurrences events of
+// k fall within the window, k fires CollectFor later unless it is held or
+// suppressed. The delay starts at arrival: logs can be shipped late, and the
+// rest of the burst is then still on its way.
+func (d *Detector) Add(k Key, minOccurrences int, sig signature.Signature, e domain.LogEvent, now time.Time) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	st := d.keys[k]
@@ -88,7 +90,7 @@ func (d *Detector) Add(k Key, minOccurrences int, sig signature.Signature, e dom
 		return
 	}
 	if len(st.events) >= minOccurrences {
-		st.readyAt = e.Timestamp.Add(d.cfg.CollectFor)
+		st.readyAt = now.Add(d.cfg.CollectFor)
 	}
 }
 

@@ -50,7 +50,7 @@ flowchart TD
 
 3. **Sign** — The event is routed to its target repository (`targets:` or `scm.*`). The stack trace is parsed (error type + frames), each frame is resolved onto the repository's file list (fetched from GitHub, cached 10 min) by longest path-suffix match, and the signature is hashed from the service, the error type and the first in-repo frame's file and function — or, without a frame, from the first line with numbers, IDs, timestamps and addresses replaced by `<*>`. If the file list cannot be read, events are held and retried rather than signed differently.
 
-4. **Detect, dedup and enrich** — The detector keeps a window per (repository, signature). When a signature reaches `detect.min_occurrences` within `detect.window`, tailfix waits `detect.collect_for` for more events, then checks GitHub (see [Deduplication](#deduplication)). If it proceeds, the in-repo files from the stack trace (up to 3) are fetched as context. `Incident.Pattern` (first line, ≤ 120 chars) and `Incident.Summary` are what the LLM sees of the logs — raw log bodies are never forwarded.
+4. **Detect, dedup and enrich** — The detector keeps a window per (repository, signature). When a signature reaches `detect.min_occurrences` within `detect.window`, tailfix waits `detect.collect_for` (counted from when the error reached it) for more events, then checks GitHub (see [Deduplication](#deduplication)). If it proceeds, the in-repo files from the stack trace (up to 3) are fetched as context. `Incident.Pattern` (first line, ≤ 120 chars) and `Incident.Summary` are what the LLM sees of the logs — raw log bodies are never forwarded.
 
 5. **Triage** — LLM prompt asks: *is this actionable, what is the severity?* Uses a JSON Schema contract so the response is always valid JSON `{"actionable": bool, "severity": "low|medium|high|critical", "summary": "..."}`. Non-actionable incidents end with a "Not a code fix" issue.
 
@@ -93,7 +93,7 @@ watching ──(all checks green)──────────────► p
 ```
 
 - **Is it tailfix's fault?** A check that also fails on the base branch, a cancelled/timed-out job or an infrastructure signal in the log (runner lost, network/registry timeout, disk full, OOM) is not; everything else is classified by the LLM from the log excerpt and the PR diff. When an existing test fails because it asserts the old behaviour, tailfix does not touch it — the comment names the test for a human.
-- **Both check runs and legacy commit statuses** count; tailfix never declares success while any check is red or a workflow run is unfinished (jobs waiting for others through `needs:` are not listed as checks yet).
+- **Both check runs and legacy commit statuses** count; tailfix never declares success while any check is red or a workflow run is unfinished (jobs waiting for others through `needs:` are not listed as checks yet). GitHub gives fine-grained tokens no access to check runs, so with them tailfix reads the GitHub Actions jobs instead. Checks that other GitHub Apps report are then not seen; use a classic token with the `repo` scope if you need them.
 - **Repeated failures do not run up costs.** When a check of the PR fails after the LLM was asked (unusable answer, timeout, rejected push), the wait before the next try doubles, and after 5 failures in a row tailfix comments and stops. LLM and GitHub outages do not count.
 - **CI that takes longer** than ~30 minutes per run may need a larger `ci.max_watch` (worst case ≈ first run + re-run + 3 × (fix run + re-run)).
 

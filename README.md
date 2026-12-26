@@ -126,9 +126,9 @@ More in [Security](docs/how-it-works.md#security) and [What is sent to the LLM](
 
 ## Good to know
 
-- **tailfix is new.** It is tested against simulated Loki, Claude and GitHub servers, not yet in production. Try it on a test repository first.
+- **tailfix is new.** Try it on a test repository first.
 - Logs must be in **Loki** and code on **GitHub** (GitHub Enterprise works too).
-- Only **GitHub Actions** logs can be read when CI fails. Other CI systems are seen as passed or failed.
+- Only **GitHub Actions** logs can be read when CI fails. Other CI systems are seen as passed or failed, if they report a commit status.
 - The more complete the stack trace in your logs, the better the fix.
 
 ## Documentation

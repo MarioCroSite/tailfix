@@ -20,6 +20,11 @@ import (
 // maxETagEntries bounds the conditional-request cache.
 const maxETagEntries = 500
 
+const (
+	perPage         = 100 // GitHub's maximum page size
+	statusCompleted = "completed"
+)
+
 // maxJobLogBytes bounds a downloaded job log; failures are reported near the
 // end, so the tail is kept.
 var maxJobLogBytes = 8 << 20
@@ -96,18 +101,38 @@ func (o *PROpener) GetPR(ctx context.Context, number int) (ports.PRState, error)
 }
 
 // Checks returns the check runs, legacy commit statuses and unfinished GitHub
-// Actions workflow runs of sha.
+// Actions workflow runs of sha. GitHub gives no fine-grained token access to
+// check runs; the jobs of the workflow runs are read instead.
 func (o *PROpener) Checks(ctx context.Context, sha string) ([]ports.CheckResult, error) {
+	out, err := o.checkRuns(ctx, sha)
+	if isForbidden(err) {
+		out, err = o.actionsJobs(ctx, sha)
+	}
+	if err != nil {
+		return nil, err
+	}
+	statuses, err := o.commitStatuses(ctx, sha)
+	if err != nil {
+		return nil, err
+	}
+	unfinished, err := o.unfinishedRuns(ctx, sha)
+	if err != nil {
+		return nil, err
+	}
+	return append(append(out, statuses...), unfinished...), nil
+}
+
+func (o *PROpener) checkRuns(ctx context.Context, sha string) ([]ports.CheckResult, error) {
 	var out []ports.CheckResult
 	for page := 1; ; page++ {
 		var resp struct {
 			TotalCount int `json:"total_count"`
 			CheckRuns  []struct {
-				ID         int64   `json:"id"`
-				Name       string  `json:"name"`
-				Status     string  `json:"status"`
-				Conclusion *string `json:"conclusion"`
-				DetailsURL string  `json:"details_url"`
+				ID         int64  `json:"id"`
+				Name       string `json:"name"`
+				Status     string `json:"status"`
+				Conclusion string `json:"conclusion"`
+				DetailsURL string `json:"details_url"`
 				App        struct {
 					Slug string `json:"slug"`
 				} `json:"app"`
@@ -116,15 +141,11 @@ func (o *PROpener) Checks(ctx context.Context, sha string) ([]ports.CheckResult,
 				} `json:"output"`
 			} `json:"check_runs"`
 		}
-		q := url.Values{"per_page": {"100"}, "page": {strconv.Itoa(page)}}
-		if err := o.getCached(ctx, "list check runs", o.repoURL("commits", sha, "check-runs")+"?"+q.Encode(), &resp); err != nil {
+		if err := o.getCached(ctx, "list check runs", o.repoURL("commits", sha, "check-runs")+"?"+pageQuery(page), &resp); err != nil {
 			return nil, err
 		}
 		for _, cr := range resp.CheckRuns {
-			res := ports.CheckResult{Name: cr.Name, Completed: cr.Status == "completed", Summary: cr.Output.Summary}
-			if cr.Conclusion != nil {
-				res.Conclusion = *cr.Conclusion
-			}
+			res := ports.CheckResult{Name: cr.Name, Completed: cr.Status == statusCompleted, Conclusion: cr.Conclusion, Summary: cr.Output.Summary}
 			if cr.App.Slug == "github-actions" {
 				res.Actions = true
 				res.JobID = cr.ID
@@ -134,11 +155,61 @@ func (o *PROpener) Checks(ctx context.Context, sha string) ([]ports.CheckResult,
 			}
 			out = append(out, res)
 		}
-		if len(resp.CheckRuns) < 100 || len(out) >= resp.TotalCount {
-			break
+		if len(resp.CheckRuns) < perPage || len(out) >= resp.TotalCount {
+			return out, nil
 		}
 	}
+}
 
+// actionsJobs reports the GitHub Actions jobs of sha in place of its check
+// runs. A finished run without jobs, such as one with an invalid workflow file,
+// is reported itself.
+func (o *PROpener) actionsJobs(ctx context.Context, sha string) ([]ports.CheckResult, error) {
+	runs, err := o.workflowRuns(ctx, sha)
+	if err != nil {
+		return nil, fmt.Errorf("reading CI needs the token permission Actions: %w", err)
+	}
+	var out []ports.CheckResult
+	for _, run := range runs {
+		jobs, err := o.runJobs(ctx, run.ID)
+		if err != nil {
+			return nil, err
+		}
+		if len(jobs) == 0 && run.Status == statusCompleted {
+			jobs = []ports.CheckResult{{Name: run.Name, Completed: true, Conclusion: run.Conclusion}}
+		}
+		out = append(out, jobs...)
+	}
+	return out, nil
+}
+
+// runJobs lists the jobs of a workflow run's latest attempt.
+func (o *PROpener) runJobs(ctx context.Context, runID int64) ([]ports.CheckResult, error) {
+	var out []ports.CheckResult
+	for page := 1; ; page++ {
+		var resp struct {
+			Jobs []struct {
+				ID         int64  `json:"id"`
+				Name       string `json:"name"`
+				Status     string `json:"status"`
+				Conclusion string `json:"conclusion"`
+			} `json:"jobs"`
+		}
+		u := o.repoURL("actions", "runs", strconv.FormatInt(runID, 10), "jobs") + "?" + pageQuery(page)
+		if err := o.getCached(ctx, "list workflow jobs", u, &resp); err != nil {
+			return nil, err
+		}
+		for _, j := range resp.Jobs {
+			out = append(out, ports.CheckResult{Name: j.Name, Completed: j.Status == statusCompleted, Conclusion: j.Conclusion, Actions: true, JobID: j.ID, RunID: runID})
+		}
+		if len(resp.Jobs) < perPage {
+			return out, nil
+		}
+	}
+}
+
+func (o *PROpener) commitStatuses(ctx context.Context, sha string) ([]ports.CheckResult, error) {
+	var out []ports.CheckResult
 	for page := 1; ; page++ {
 		var status struct {
 			Statuses []struct {
@@ -147,8 +218,7 @@ func (o *PROpener) Checks(ctx context.Context, sha string) ([]ports.CheckResult,
 				Description string `json:"description"`
 			} `json:"statuses"`
 		}
-		q := url.Values{"per_page": {"100"}, "page": {strconv.Itoa(page)}}
-		if err := o.getCached(ctx, "get combined status", o.repoURL("commits", sha, "status")+"?"+q.Encode(), &status); err != nil {
+		if err := o.getCached(ctx, "get combined status", o.repoURL("commits", sha, "status")+"?"+pageQuery(page), &status); err != nil {
 			return nil, err
 		}
 		for _, st := range status.Statuses {
@@ -158,44 +228,60 @@ func (o *PROpener) Checks(ctx context.Context, sha string) ([]ports.CheckResult,
 			}
 			out = append(out, res)
 		}
-		if len(status.Statuses) < 100 {
-			break
+		if len(status.Statuses) < perPage {
+			return out, nil
 		}
 	}
-	unfinished, err := o.unfinishedRuns(ctx, sha)
-	if err != nil {
-		return nil, err
-	}
-	return append(out, unfinished...), nil
 }
 
 // unfinishedRuns reports workflow runs still in progress. Jobs waiting for
-// others (needs:) have no check run yet, so check runs alone can all be green
+// others (needs:) are not listed yet, so the listed ones can all be green
 // before the workflow is done. Without Actions access there is nothing to add.
 func (o *PROpener) unfinishedRuns(ctx context.Context, sha string) ([]ports.CheckResult, error) {
-	var resp struct {
-		WorkflowRuns []struct {
-			Name   string `json:"name"`
-			Status string `json:"status"`
-		} `json:"workflow_runs"`
-	}
-	q := url.Values{"head_sha": {sha}, "per_page": {"100"}}
-	err := o.getCached(ctx, "list workflow runs", o.repoURL("actions", "runs")+"?"+q.Encode(), &resp)
+	runs, err := o.workflowRuns(ctx, sha)
 	var httpErr *resilience.HTTPError
-	if errors.As(err, &httpErr) && (httpErr.StatusCode == http.StatusForbidden || httpErr.StatusCode == http.StatusNotFound) &&
-		!strings.Contains(httpErr.Detail, "rate limit") {
+	if isForbidden(err) || errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusNotFound {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
 	var out []ports.CheckResult
-	for _, run := range resp.WorkflowRuns {
-		if run.Status != "completed" {
+	for _, run := range runs {
+		if run.Status != statusCompleted {
 			out = append(out, ports.CheckResult{Name: run.Name})
 		}
 	}
 	return out, nil
+}
+
+type workflowRun struct {
+	ID         int64  `json:"id"`
+	Name       string `json:"name"`
+	Status     string `json:"status"`
+	Conclusion string `json:"conclusion"`
+}
+
+func (o *PROpener) workflowRuns(ctx context.Context, sha string) ([]workflowRun, error) {
+	var resp struct {
+		WorkflowRuns []workflowRun `json:"workflow_runs"`
+	}
+	q := url.Values{"head_sha": {sha}, "per_page": {strconv.Itoa(perPage)}}
+	if err := o.getCached(ctx, "list workflow runs", o.repoURL("actions", "runs")+"?"+q.Encode(), &resp); err != nil {
+		return nil, err
+	}
+	return resp.WorkflowRuns, nil
+}
+
+// isForbidden reports a missing token permission. GitHub also answers 403 when
+// a rate limit is hit.
+func isForbidden(err error) bool {
+	var httpErr *resilience.HTTPError
+	return errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusForbidden && !strings.Contains(httpErr.Detail, "rate limit")
+}
+
+func pageQuery(page int) string {
+	return url.Values{"per_page": {strconv.Itoa(perPage)}, "page": {strconv.Itoa(page)}}.Encode()
 }
 
 // BranchHead returns the commit a branch points to.

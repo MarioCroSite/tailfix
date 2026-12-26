@@ -123,7 +123,7 @@ Unknown keys in `config.yaml` are rejected at startup, so typos and removed opti
 | Variable | Required | Description |
 |---|---|---|
 | `TAILFIX_ANTHROPIC_API_KEY` | when `llm.kind: anthropic` | Anthropic API key |
-| `TAILFIX_GITHUB_TOKEN` | when `scm.kind: github` or `targets:` is set | GitHub fine-grained token on the target repos with **Contents, Pull requests and Issues: read & write**, **Checks: read**, **Commit statuses: read** and **Actions: read & write** (the last three for the CI feedback loop; organisations may require admin approval) |
+| `TAILFIX_GITHUB_TOKEN` | when `scm.kind: github` or `targets:` is set | GitHub fine-grained token on the target repos with **Contents, Pull requests and Issues: read & write**, **Commit statuses: read** and **Actions: read & write** (the last two for the CI feedback loop; organisations may require admin approval) |
 | `TAILFIX_LOKI_PASSWORD` | when a Loki auth block has `kind: basic` | Loki password (Grafana Cloud: an access-policy token); `secret_env` picks another variable name |
 | `TAILFIX_LOKI_TOKEN` | when a Loki auth block has `kind: bearer` | Loki bearer token; `secret_env` picks another variable name |
 | `TAILFIX_DATABASE_URL` | when `state.kind: postgres` | PostgreSQL connection URL, e.g. `postgres://tailfix:…@db:5432/tailfix?sslmode=require` |
