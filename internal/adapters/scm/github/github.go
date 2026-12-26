@@ -39,9 +39,13 @@ type PROpener struct {
 	client        *http.Client
 	fetchExecutor *resilience.Executor[string]
 	prExecutor    *resilience.Executor[domain.ItemRef]
+	itemsExecutor *resilience.Executor[[]ports.TrackedItem]
 
 	labelsMu sync.Mutex
 	labelsOK map[string]bool // labels known to exist in the repo
+
+	modesMu    sync.Mutex
+	executable map[string]bool // files with mode 100755, from the last ListFiles
 
 	etagMu sync.Mutex
 	etags  map[string]cachedResponse // conditional GET cache, see getCached
@@ -81,11 +85,12 @@ func NewWithBaseURL(cfg Config, baseURL string) *PROpener {
 }
 
 // WithResilience configures the resilience stack for this opener.
-// Two executors are built (one for FetchFile, one for OpenDraftPR) so each
-// maintains independent circuit-breaker and rate-limiter state.
+// Separate executors are built for FetchFile, OpenDraftPR and the deduplication
+// lookups so each maintains independent circuit-breaker and rate-limiter state.
 func (o *PROpener) WithResilience(cfg resilience.Config) *PROpener {
 	o.fetchExecutor = resilience.NewExecutor[string](cfg)
 	o.prExecutor = resilience.NewExecutor[domain.ItemRef](cfg)
+	o.itemsExecutor = resilience.NewExecutor[[]ports.TrackedItem](cfg)
 	return o
 }
 
@@ -145,16 +150,11 @@ func (o *PROpener) doOpenDraftPR(ctx context.Context, cs domain.ChangeSet) (doma
 		return domain.ItemRef{}, err
 	}
 
-	paths := sortedPaths(cs.Files)
-	entries := make([]map[string]string, 0, len(paths))
-	for _, p := range paths {
-		entries = append(entries, map[string]string{"path": p, "mode": "100644", "type": "blob", "content": cs.Files[p]})
-	}
 	var tree struct {
 		SHA string `json:"sha"`
 	}
 	if _, err := o.doJSON(ctx, "create tree", http.MethodPost, o.repoURL("git", "trees"),
-		map[string]any{"base_tree": baseCommit.Tree.SHA, "tree": entries}, &tree, http.StatusCreated); err != nil {
+		map[string]any{"base_tree": baseCommit.Tree.SHA, "tree": o.treeEntries(cs.Files)}, &tree, http.StatusCreated); err != nil {
 		return domain.ItemRef{}, err
 	}
 
@@ -291,13 +291,37 @@ func (o *PROpener) addLabels(ctx context.Context, number int, labels []string) e
 	return err
 }
 
-// ListFiles lists the blobs of the base branch (ports.RepoTree).
+// Git tree entry modes.
+const (
+	modeRegular    = "100644"
+	modeExecutable = "100755"
+	modeSymlink    = "120000"
+)
+
+// treeEntries describes files for the Git trees API, keeping the executable
+// bit of scripts as seen by the last ListFiles.
+func (o *PROpener) treeEntries(files map[string]string) []map[string]string {
+	o.modesMu.Lock()
+	defer o.modesMu.Unlock()
+	entries := make([]map[string]string, 0, len(files))
+	for _, p := range sortedPaths(files) {
+		mode := modeRegular
+		if o.executable[p] {
+			mode = modeExecutable
+		}
+		entries = append(entries, map[string]string{"path": p, "mode": mode, "type": "blob", "content": files[p]})
+	}
+	return entries
+}
+
+// ListFiles lists the regular files of the base branch (ports.RepoTree).
 func (o *PROpener) ListFiles(ctx context.Context) ([]string, bool, error) {
 	var tree struct {
 		Truncated bool `json:"truncated"`
 		Tree      []struct {
 			Path string `json:"path"`
 			Type string `json:"type"`
+			Mode string `json:"mode"`
 		} `json:"tree"`
 	}
 	u := o.repoURL("git", "trees", o.cfg.BaseBranch) + "?recursive=1"
@@ -305,11 +329,19 @@ func (o *PROpener) ListFiles(ctx context.Context) ([]string, bool, error) {
 		return nil, false, err
 	}
 	var paths []string
+	executable := map[string]bool{}
 	for _, e := range tree.Tree {
-		if e.Type == "blob" {
-			paths = append(paths, e.Path)
+		if e.Type != "blob" || e.Mode == modeSymlink {
+			continue
+		}
+		paths = append(paths, e.Path)
+		if e.Mode == modeExecutable {
+			executable[e.Path] = true
 		}
 	}
+	o.modesMu.Lock()
+	o.executable = executable
+	o.modesMu.Unlock()
 	return paths, tree.Truncated, nil
 }
 
@@ -340,6 +372,20 @@ func (it issueJSON) tracked() ports.TrackedItem {
 
 // FindBySignature scans issues and PRs carrying label for the signature marker.
 func (o *PROpener) FindBySignature(ctx context.Context, label, sigKey string) ([]ports.TrackedItem, error) {
+	return o.lookup(ctx, func(ctx context.Context) ([]ports.TrackedItem, error) {
+		return o.doFindBySignature(ctx, label, sigKey)
+	})
+}
+
+// lookup runs a read-only item lookup under the resilience policies.
+func (o *PROpener) lookup(ctx context.Context, fn func(context.Context) ([]ports.TrackedItem, error)) ([]ports.TrackedItem, error) {
+	if o.itemsExecutor != nil {
+		return o.itemsExecutor.Execute(ctx, fn)
+	}
+	return fn(ctx)
+}
+
+func (o *PROpener) doFindBySignature(ctx context.Context, label, sigKey string) ([]ports.TrackedItem, error) {
 	marker := ports.Marker(sigKey)
 	var out []ports.TrackedItem
 	for page := 1; page <= maxIssuePages; page++ {
@@ -362,6 +408,12 @@ func (o *PROpener) FindBySignature(ctx context.Context, label, sigKey string) ([
 
 // GetItems fetches the current state of known items; deleted ones are skipped.
 func (o *PROpener) GetItems(ctx context.Context, numbers []int) ([]ports.TrackedItem, error) {
+	return o.lookup(ctx, func(ctx context.Context) ([]ports.TrackedItem, error) {
+		return o.doGetItems(ctx, numbers)
+	})
+}
+
+func (o *PROpener) doGetItems(ctx context.Context, numbers []int) ([]ports.TrackedItem, error) {
 	var out []ports.TrackedItem
 	for _, n := range numbers {
 		var it issueJSON
@@ -412,7 +464,7 @@ func (o *PROpener) doJSON(ctx context.Context, op, method, url string, body, out
 	}
 	defer resp.Body.Close()
 	if !slices.Contains(okStatuses, resp.StatusCode) {
-		return resp.StatusCode, &resilience.HTTPError{Op: "github " + op, StatusCode: resp.StatusCode}
+		return resp.StatusCode, resilience.NewHTTPError("github "+op, resp)
 	}
 	if out != nil && resp.StatusCode < 300 {
 		if err := json.NewDecoder(resp.Body).Decode(out); err != nil {

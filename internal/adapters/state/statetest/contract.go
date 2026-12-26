@@ -147,7 +147,7 @@ func Run(t *testing.T, newStore func(t *testing.T) ports.StateStore) {
 		started := time.Date(2026, 10, 25, 21, 5, 2, 123456000, time.UTC)
 		return domain.CIWatch{
 			Repo: repo, PRNumber: 57, Signature: "3f9a1c7d20be4e81", Branch: "bug/PAY-3f9a1c-x-2",
-			LastSHA: "e4d91a0", Attempts: 1, RerunDone: true, State: domain.WatchWatching,
+			LastSHA: "e4d91a0", Attempts: 1, Failures: 2, RerunDone: true, State: domain.WatchWatching,
 			StartedAt: started, HeadSince: started.Add(7 * time.Minute), CheckedAt: started.Add(14 * time.Minute),
 			History: []domain.CIAttempt{
 				{Attempt: 1, At: started.Add(6 * time.Minute), FailedCheck: "build / test", Cause: "c1", Change: "ch1", Commit: "e4d91a0"},
@@ -211,7 +211,7 @@ func Run(t *testing.T, newStore func(t *testing.T) ports.StateStore) {
 		w := watch(source(t))
 		_, err := s.CreateWatchIfAbsent(ctx, w)
 		require.NoError(t, err)
-		w.Attempts, w.State = 3, domain.WatchGaveUp
+		w.Attempts, w.Failures, w.State = 3, 5, domain.WatchGaveUp
 		w.History = append(w.History, domain.CIAttempt{Attempt: 3, At: w.StartedAt, Cause: "c3"})
 		require.NoError(t, s.SaveWatch(ctx, w))
 		_, stillWatching := findWatch(t, s, domain.WatchWatching, w.Repo)
@@ -219,6 +219,7 @@ func Run(t *testing.T, newStore func(t *testing.T) ports.StateStore) {
 		got, ok := findWatch(t, s, domain.WatchGaveUp, w.Repo)
 		require.True(t, ok)
 		assert.Equal(t, 3, got.Attempts)
+		assert.Equal(t, 5, got.Failures)
 		assert.Len(t, got.History, 3)
 	})
 

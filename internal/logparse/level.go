@@ -106,8 +106,13 @@ func jsonLevel(body string) string {
 		return ""
 	}
 	for _, k := range jsonKeys {
-		if s, ok := doc[k].(string); ok {
-			if lvl := canonical(s); lvl != "" {
+		switch v := doc[k].(type) {
+		case string:
+			if lvl := canonical(v); lvl != "" {
+				return lvl
+			}
+		case float64:
+			if lvl := numericLevel(v); lvl != "" {
 				return lvl
 			}
 		}
@@ -116,6 +121,24 @@ func jsonLevel(body string) string {
 		if s, ok := nested["level"].(string); ok {
 			return canonical(s)
 		}
+	}
+	return ""
+}
+
+// numericLevel maps the pino/bunyan scale (10 trace … 60 fatal). Values below
+// 10 are left unresolved: they belong to other scales such as syslog's.
+func numericLevel(v float64) string {
+	switch {
+	case v >= 60:
+		return LevelCritical
+	case v >= 50:
+		return LevelError
+	case v >= 40:
+		return LevelWarn
+	case v >= 30:
+		return LevelInfo
+	case v >= 10:
+		return LevelDebug
 	}
 	return ""
 }

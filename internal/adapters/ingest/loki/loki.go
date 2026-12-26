@@ -278,7 +278,7 @@ type entryMeta struct {
 // fetch returns the page's not-yet-seen lines in timestamp order, the raw entry
 // count, and the largest timestamp on the page.
 func (r *reader) fetch(ctx context.Context, startNs, endNs int64) ([]logparse.Line, int, int64, error) {
-	u, err := url.Parse(r.cfg.URL + "/loki/api/v1/query_range")
+	u, err := url.Parse(strings.TrimRight(r.cfg.URL, "/") + "/loki/api/v1/query_range")
 	if err != nil {
 		return nil, 0, 0, fmt.Errorf("parse loki url: %w", err)
 	}
@@ -301,7 +301,7 @@ func (r *reader) fetch(ctx context.Context, startNs, endNs int64) ([]logparse.Li
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, 0, 0, &resilience.HTTPError{Op: "loki query_range", StatusCode: resp.StatusCode}
+		return nil, 0, 0, resilience.NewHTTPError("loki query_range", resp)
 	}
 	var lr lokiResponse
 	if err := json.NewDecoder(resp.Body).Decode(&lr); err != nil {
@@ -409,11 +409,16 @@ func toEvent(l logparse.Line) domain.LogEvent {
 			break
 		}
 	}
+	msg := logparse.Message(l.Text)
+	level := logparse.DetectLevel(l.Labels, l.Text)
+	if !logparse.IsError(level) && logparse.HasStackTrace(msg) {
+		level = logparse.LevelError // the trace was escaped inside a structured entry
+	}
 	return domain.LogEvent{
 		Timestamp: l.Timestamp,
-		Level:     logparse.DetectLevel(l.Labels, l.Text),
+		Level:     level,
 		Service:   svc,
-		Message:   l.Text,
+		Message:   msg,
 		Labels:    l.Labels,
 	}
 }

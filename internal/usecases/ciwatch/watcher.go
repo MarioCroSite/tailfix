@@ -12,13 +12,18 @@ import (
 	"tailfix/internal/domain"
 	"tailfix/internal/ports"
 	"tailfix/internal/repomap"
+	"tailfix/internal/resilience"
+	"tailfix/internal/sanitizer"
 )
 
 const (
 	commentExcerptLines = 60
-	maxCauseInMessage   = 60
-	markerPrefix        = "<!-- tailfix:signature="
-	sectionHeading      = "## CI fixes by tailfix"
+	// maxFailures consecutive failed visits end a watch; with the poller's
+	// growing waits that is about half an hour at the default interval.
+	maxFailures       = 5
+	maxCauseInMessage = 60
+	markerPrefix      = "<!-- tailfix:signature="
+	sectionHeading    = "## CI fixes by tailfix"
 )
 
 // Config bounds one watch.
@@ -50,10 +55,33 @@ func NewWatcher(host ports.CIHost, llm ports.LLMProvider, index func(context.Con
 	return &Watcher{host: host, llm: llm, index: index, cfg: cfg, now: now, log: log}
 }
 
-// Visit looks at the watch's PR once and returns the updated watch. Errors
-// are transient (LLM or GitHub unavailable): the watch keeps its attempts and
-// the caller retries on a later poll.
+// Visit looks at the watch's PR once and returns the updated watch. On an
+// error the watch keeps its attempts and the caller retries on a later poll.
+// Failures after the LLM was asked are counted, because every retry pays for
+// the same calls again; after maxFailures in a row the watch gives up.
+// Outages are not counted: they pass by themselves.
 func (w *Watcher) Visit(ctx context.Context, watch domain.CIWatch) (domain.CIWatch, error) {
+	askedLLM := false
+	updated, err := w.visit(ctx, watch, &askedLLM)
+	if err == nil || !askedLLM || resilience.IsOutage(err) {
+		return updated, err
+	}
+	updated.Failures++
+	if updated.Failures < maxFailures {
+		return updated, err
+	}
+	log := w.log.With("repo", watch.Repo, "pr", watch.PRNumber)
+	log.Warn("CI watch keeps failing, giving up", "failures", updated.Failures, "err", err)
+	done, commentErr := w.giveUp(ctx, updated, fmt.Sprintf("tailfix stopped watching this PR: it could not process the CI failure %d times in a row. "+
+		"The tailfix log has the reason.", updated.Failures))
+	if commentErr != nil {
+		log.Warn("comment on giving up failed", "err", commentErr)
+		done.State = domain.WatchGaveUp
+	}
+	return done, nil
+}
+
+func (w *Watcher) visit(ctx context.Context, watch domain.CIWatch, askedLLM *bool) (domain.CIWatch, error) {
 	now := w.now()
 	watch.CheckedAt = now
 	log := w.log.With("repo", watch.Repo, "pr", watch.PRNumber)
@@ -116,6 +144,7 @@ func (w *Watcher) Visit(ctx context.Context, watch domain.CIWatch) (domain.CIWat
 	if err != nil {
 		return watch, err
 	}
+	*askedLLM = true
 	v, err := Classify(ctx, w.llm, failures, baseFailed, prFiles)
 	if err != nil {
 		return watch, err
@@ -138,6 +167,7 @@ func (w *Watcher) Visit(ctx context.Context, watch domain.CIWatch) (domain.CIWat
 		}
 		log.Info("re-running failed jobs not caused by tailfix", "checks", checkNames(checksOf(v.NotOurs)))
 		watch.RerunDone = true
+		watch.Failures = 0
 		return watch, nil
 	}
 	return w.giveUp(ctx, watch, notOursComment(v.NotOurs, baseFailed))
@@ -226,6 +256,7 @@ func (w *Watcher) fix(ctx context.Context, watch domain.CIWatch, v Verdict, prFi
 	watch.LastSHA = sha
 	watch.HeadSince = now
 	watch.RerunDone = false
+	watch.Failures = 0
 	return watch, nil
 }
 
@@ -265,6 +296,7 @@ func (w *Watcher) giveUp(ctx context.Context, watch domain.CIWatch, comment stri
 func (w *Watcher) readFailures(ctx context.Context, failed []ports.CheckResult) ([]Failure, error) {
 	out := make([]Failure, 0, len(failed))
 	for _, c := range failed {
+		c.Summary = sanitizer.Redact(c.Summary)
 		f := Failure{Check: c}
 		if c.Actions && c.JobID != 0 {
 			raw, err := w.host.JobLog(ctx, c.JobID)
@@ -323,7 +355,9 @@ func (w *Watcher) failureComment(ctx context.Context, watch domain.CIWatch, v Ve
 		w.log.Warn("CI give-up suggestion failed", "err", err)
 	}
 	if len(last) > 0 && last[0].Excerpt != "" {
-		fmt.Fprintf(&sb, "\n<details><summary>Log excerpt</summary>\n\n```\n%s\n```\n</details>\n", firstLines(last[0].Excerpt, commentExcerptLines))
+		excerpt := firstLines(last[0].Excerpt, commentExcerptLines)
+		fence := codeFence(excerpt)
+		fmt.Fprintf(&sb, "\n<details><summary>Log excerpt</summary>\n\n%s\n%s\n%s\n</details>\n", fence, excerpt, fence)
 	}
 	return sb.String()
 }
@@ -414,6 +448,16 @@ func truncate(s string, n int) string {
 		return string(r[:n-1]) + "…"
 	}
 	return s
+}
+
+// codeFence returns a Markdown fence longer than any backtick run in s, so
+// log text cannot close it.
+func codeFence(s string) string {
+	fence := "```"
+	for strings.Contains(s, fence) {
+		fence += "`"
+	}
+	return fence
 }
 
 func firstLines(s string, n int) string {

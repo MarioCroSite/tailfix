@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -257,6 +258,9 @@ func (c *Config) Validate() error {
 		return err
 	}
 	for _, t := range c.Targets {
+		if t.LokiQuery != "" && t.LokiURL == "" && c.Ingest.URL == "" {
+			return fmt.Errorf("targets[%s].loki_url or ingest.url is required when loki_query is set", t.Service)
+		}
 		if t.LokiAuth == nil {
 			continue
 		}
@@ -334,27 +338,42 @@ func defaults() Config {
 			IgnoreLabel:    "tailfix:ignore",
 		},
 		LLM: LLMConfig{
-			Timeout: 2 * time.Minute,
+			Timeout: 5 * time.Minute,
 		},
 		Pipeline: PipelineConfig{
-			Timeout:             10 * time.Minute,
+			Timeout:             15 * time.Minute,
 			RemediationAttempts: 2,
 		},
 		Resilience: resilience.DefaultConfig(),
 	}
 }
 
-// ParseRepoURL extracts owner and repo from a GitHub HTTPS URL.
-// Accepts https://github.com/owner/repo and https://github.com/owner/repo.git.
-func ParseRepoURL(rawURL string) (owner, repo string, err error) {
-	rawURL = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(rawURL), ".git"))
-	const prefix = "https://github.com/"
-	if !strings.HasPrefix(rawURL, prefix) {
-		return "", "", fmt.Errorf("unsupported repo URL %q: must start with %s", rawURL, prefix)
+// ParseRepoURL extracts owner and repo from an HTTPS repository URL such as
+// https://github.com/owner/repo(.git). baseURL is scm.base_url: with GitHub
+// Enterprise its host is accepted too, any other host is rejected because
+// tailfix would look for the repository on the wrong server.
+func ParseRepoURL(rawURL, baseURL string) (owner, repo string, err error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Scheme != "https" {
+		return "", "", fmt.Errorf("unsupported repo URL %q: must start with https://", rawURL)
 	}
-	parts := strings.SplitN(strings.TrimPrefix(rawURL, prefix), "/", 2)
+	if !knownHost(u.Host, baseURL) {
+		return "", "", fmt.Errorf("unsupported repo URL %q: host is neither github.com nor the scm.base_url host", rawURL)
+	}
+	parts := strings.Split(strings.TrimSuffix(strings.Trim(u.Path, "/"), ".git"), "/")
 	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-		return "", "", fmt.Errorf("invalid repo URL %q: expected https://github.com/owner/repo", rawURL)
+		return "", "", fmt.Errorf("invalid repo URL %q: expected https://%s/owner/repo", rawURL, u.Host)
 	}
 	return parts[0], parts[1], nil
+}
+
+func knownHost(host, baseURL string) bool {
+	if host == "github.com" {
+		return true
+	}
+	base, err := url.Parse(baseURL)
+	if err != nil || base.Host == "" {
+		return false
+	}
+	return host == base.Host || "api."+host == base.Host
 }

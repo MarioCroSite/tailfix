@@ -49,8 +49,8 @@ func TestLoadDefaults(t *testing.T) {
 	assert.Equal(t, 3, cfg.CI.MaxAttempts)
 	assert.Equal(t, 5*time.Second, cfg.Ingest.PollInterval)
 	assert.Equal(t, resilience.DefaultConfig(), cfg.Resilience)
-	assert.Equal(t, 2*time.Minute, cfg.LLM.Timeout)
-	assert.Equal(t, 10*time.Minute, cfg.Pipeline.Timeout)
+	assert.Equal(t, 5*time.Minute, cfg.LLM.Timeout)
+	assert.Equal(t, 15*time.Minute, cfg.Pipeline.Timeout)
 	assert.Equal(t, 2, cfg.Pipeline.RemediationAttempts)
 	assert.Equal(t, 2*time.Second, cfg.Ingest.Delay)
 	assert.Equal(t, 5*time.Minute, cfg.Ingest.Lookback)
@@ -112,13 +112,17 @@ func TestParseRepoURL(t *testing.T) {
 		{"https://github.com/MarioCroSite/tailfix.git", "MarioCroSite", "tailfix", false},
 		{"https://github.com/MarioCroSite/tailfix", "MarioCroSite", "tailfix", false},
 		{"https://github.com/org/my-repo.git", "org", "my-repo", false},
+		{"https://github.com/org/my-repo/", "org", "my-repo", false},
+		{"https://github.com/org/my-repo.git/", "org", "my-repo", false},
+		{"https://github.com/org/my-repo/tree/main", "", "", true},
+		{"https://gitlab.com/org/my-repo", "", "", true},
 		{"not-a-url", "", "", true},
 		{"https://github.com/onlyowner", "", "", true},
 		{"https://github.com/", "", "", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.url, func(t *testing.T) {
-			owner, repo, err := config.ParseRepoURL(tt.url)
+			owner, repo, err := config.ParseRepoURL(tt.url, "")
 			if tt.wantErr {
 				require.Error(t, err)
 				return
@@ -332,4 +336,33 @@ func TestValidateCI(t *testing.T) {
 	cfg, err := config.Load(writeConfig(t, "ci:\n  enabled: false\n"))
 	require.NoError(t, err)
 	assert.False(t, cfg.CI.Enabled)
+}
+
+func TestParseRepoURLEnterprise(t *testing.T) {
+	cases := []struct {
+		url, base string
+		ok        bool
+	}{
+		{"https://ghe.acme.com/org/r.git", "https://ghe.acme.com/api/v3", true},
+		{"https://acme.ghe.com/org/r", "https://api.acme.ghe.com", true},
+		{"https://github.com/org/r", "https://ghe.acme.com/api/v3", true},
+		{"https://other.com/org/r", "https://ghe.acme.com/api/v3", false},
+	}
+	for _, tc := range cases {
+		owner, repo, err := config.ParseRepoURL(tc.url, tc.base)
+		if !tc.ok {
+			assert.Error(t, err, tc.url)
+			continue
+		}
+		require.NoError(t, err, tc.url)
+		assert.Equal(t, "org/r", owner+"/"+repo)
+	}
+}
+
+func TestTargetQueryNeedsALokiURL(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "c.yaml")
+	yaml := "targets:\n  - service: a\n    repo_url: https://github.com/o/r\n    loki_query: '{app=\"a\"}'\n"
+	require.NoError(t, os.WriteFile(path, []byte(yaml), 0o600))
+	_, err := config.Load(path)
+	assert.ErrorContains(t, err, "targets[a].loki_url")
 }

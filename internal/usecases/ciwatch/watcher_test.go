@@ -13,6 +13,7 @@ import (
 	"tailfix/internal/domain"
 	"tailfix/internal/ports"
 	"tailfix/internal/repomap"
+	"tailfix/internal/resilience"
 	"tailfix/internal/usecases/ciwatch"
 )
 
@@ -395,4 +396,115 @@ func TestVisitReadyForReviewBeforeBodyUpdateStops(t *testing.T) {
 	got, err := visit(t, host, newLLM(), w, t0.Add(30*time.Minute))
 	require.NoError(t, err)
 	assertStoppedSilently(t, host, got)
+}
+
+func TestGiveUpCommentFenceCannotBeClosedByTheLog(t *testing.T) {
+	host := visitHost(map[string][]ports.CheckResult{"sha1": {failingTest}})
+	host.logs = map[int64]string{88: "FAIL x\n```\n@everyone\n"}
+	w := started()
+	w.Attempts = 3
+	_, err := visit(t, host, scriptedFixLLM(), w, t0.Add(10*time.Minute))
+	require.NoError(t, err)
+	require.Len(t, host.comments, 1)
+	assert.Contains(t, host.comments[0], "\n````\nFAIL x\n```\n@everyone\n````\n")
+}
+
+func TestCheckSummaryIsRedactedForTheLLM(t *testing.T) {
+	check := ports.CheckResult{Name: "ext", Completed: true, Conclusion: "failure", Summary: "login password=hunter2 failed"}
+	host := visitHost(map[string][]ports.CheckResult{"sha1": {check}})
+	llm := scriptedFixLLM()
+	_, err := visit(t, host, llm, started(), t0.Add(10*time.Minute))
+	require.NoError(t, err)
+	require.NotEmpty(t, llm.calls("CIClassification"))
+	assert.NotContains(t, llm.calls("CIClassification")[0].User, "hunter2")
+}
+
+func TestCIRequestsLeaveRoomForThinking(t *testing.T) {
+	host := visitHost(map[string][]ports.CheckResult{"sha1": {failingTest}})
+	w := started()
+	w.Attempts = 3
+	llm := scriptedFixLLM()
+	_, err := visit(t, host, llm, w, t0.Add(10*time.Minute))
+	require.NoError(t, err)
+	require.NotEmpty(t, llm.requests)
+	for _, r := range llm.requests {
+		assert.GreaterOrEqual(t, r.MaxTokens, 8192, r.SchemaName)
+	}
+}
+
+func failingChecks() map[string][]ports.CheckResult {
+	return map[string][]ports.CheckResult{"sha1": {failingTest}}
+}
+
+func TestLLMFailureIsCounted(t *testing.T) {
+	host := visitHost(failingChecks())
+	llm := newLLM().on("CIClassification", ports.ErrOutputTruncated)
+	got, err := visit(t, host, llm, started(), t0.Add(10*time.Minute))
+	require.Error(t, err)
+	assert.Equal(t, 1, got.Failures)
+	assert.Equal(t, domain.WatchWatching, got.State)
+	assert.Empty(t, host.comments)
+}
+
+func TestRepeatedLLMFailuresGiveUpWithoutAnotherCall(t *testing.T) {
+	host := visitHost(failingChecks())
+	llm := newLLM().on("CIClassification", ports.ErrOutputTruncated)
+	w := started()
+	w.Failures = 4
+	got, err := visit(t, host, llm, w, t0.Add(40*time.Minute))
+	require.NoError(t, err)
+	assert.Equal(t, domain.WatchGaveUp, got.State)
+	require.Len(t, host.comments, 1)
+	assert.Contains(t, host.comments[0], "5 times in a row")
+	assert.Len(t, llm.requests, 1)
+}
+
+// Every retry of a rejected push pays for a new classification and fix.
+func TestFailedPushIsCounted(t *testing.T) {
+	host := visitHost(failingChecks())
+	host.pushErr = &resilience.HTTPError{Op: "github update ref", StatusCode: 403}
+	got, err := visit(t, host, scriptedFixLLM(), started(), t0.Add(10*time.Minute))
+	require.Error(t, err)
+	assert.Equal(t, 1, got.Failures)
+}
+
+func TestGivesUpEvenWhenCommentingFails(t *testing.T) {
+	host := visitHost(failingChecks())
+	host.commentErr = &resilience.HTTPError{Op: "github comment", StatusCode: 403}
+	llm := newLLM().on("CIClassification", ports.ErrOutputTruncated)
+	w := started()
+	w.Failures = 4
+	got, err := visit(t, host, llm, w, t0.Add(40*time.Minute))
+	require.NoError(t, err)
+	assert.Equal(t, domain.WatchGaveUp, got.State)
+}
+
+func TestOutagesAreNotCounted(t *testing.T) {
+	outage := &resilience.HTTPError{Op: "anthropic", StatusCode: 529}
+	w := started()
+	w.Failures = 4
+	got, err := visit(t, visitHost(failingChecks()), newLLM().on("CIClassification", outage), w, t0.Add(10*time.Minute))
+	require.Error(t, err)
+	assert.Equal(t, 4, got.Failures)
+
+	host := visitHost(failingChecks())
+	host.checksErr = errors.New("decode response")
+	got, err = visit(t, host, newLLM(), w, t0.Add(10*time.Minute))
+	require.Error(t, err)
+	assert.Equal(t, 4, got.Failures, "nothing was spent before the LLM was asked")
+}
+
+func TestProgressResetsFailures(t *testing.T) {
+	w := started()
+	w.Failures = 3
+	got, err := visit(t, visitHost(failingChecks()), scriptedFixLLM(), w, t0.Add(10*time.Minute))
+	require.NoError(t, err)
+	assert.Equal(t, "sha2", got.LastSHA)
+	assert.Zero(t, got.Failures, "a pushed fix resets the count")
+
+	notOurs := newLLM().on("CIClassification", map[string]any{"caused_by_change": false, "cause": "flaky"})
+	got, err = visit(t, visitHost(failingChecks()), notOurs, w, t0.Add(10*time.Minute))
+	require.NoError(t, err)
+	assert.True(t, got.RerunDone)
+	assert.Zero(t, got.Failures, "a re-run resets the count")
 }

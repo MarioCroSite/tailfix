@@ -14,12 +14,15 @@ import (
 	"tailfix/internal/ports"
 )
 
-// Output budgets per stage. Remediation returns edits, not whole files, so
-// 8192 tokens covers a typical fix of a few edits across 1–3 files.
+// Output budgets per stage. They are caps, not targets, and cover the model's
+// thinking as well as its short JSON answer: current models always think.
 const (
-	triageMaxTokens      = 1024
-	analysisMaxTokens    = 2048
-	remediationMaxTokens = 8192
+	triageMaxTokens      = 8192
+	analysisMaxTokens    = 8192
+	remediationMaxTokens = 16000
+
+	// maxTitleRunes keeps titles within GitHub's 256-character limit.
+	maxTitleRunes = 250
 
 	defaultRemediationAttempts = 2
 )
@@ -170,7 +173,7 @@ func (p *Pipeline) Run(ctx context.Context, inc domain.Incident, pub Publish) (R
 	}
 	cs.Branch = pub.Branch
 	cs.Labels = pub.Labels
-	cs.PRTitle = pub.TitlePrefix + cs.PRTitle
+	cs.PRTitle = titleLine(pub.TitlePrefix + cs.PRTitle)
 	cs.PRBody = joinParagraphs(pub.Header, cs.PRBody, pub.Marker)
 
 	pr, err := p.target.OpenDraftPR(ctx, cs)
@@ -212,7 +215,7 @@ func (p *Pipeline) noFix(ctx context.Context, inc domain.Incident, pub Publish, 
 		sampleEvents(inc.Events),
 		pub.Marker,
 	)
-	ref, err := p.issues.OpenIssue(ctx, ports.IssueRequest{Title: pub.TitlePrefix + title + inc.Pattern, Body: body, Labels: pub.Labels})
+	ref, err := p.issues.OpenIssue(ctx, ports.IssueRequest{Title: titleLine(pub.TitlePrefix + title + inc.Pattern), Body: body, Labels: pub.Labels})
 	if err != nil {
 		return Result{}, fmt.Errorf("open issue: %w", err)
 	}
@@ -235,11 +238,20 @@ func sampleEvents(events []domain.LogEvent) string {
 	}
 	text := b.String()
 	if len(text) > issueSampleChars {
-		text = text[:issueSampleChars] + "\n…\n"
+		text = strings.ToValidUTF8(text[:issueSampleChars], "") + "\n…\n"
 	}
 	// A log line must not be able to close the fence.
 	text = strings.ReplaceAll(text, "~~~", "~ ~ ~")
 	return "**Sample events:**\n~~~\n" + text + "~~~"
+}
+
+// titleLine folds a title onto one line and bounds its length.
+func titleLine(s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if r := []rune(s); len(r) > maxTitleRunes {
+		s = string(r[:maxTitleRunes-1]) + "…"
+	}
+	return s
 }
 
 func joinParagraphs(parts ...string) string {

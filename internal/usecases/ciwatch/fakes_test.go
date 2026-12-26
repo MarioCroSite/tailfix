@@ -74,6 +74,7 @@ type fakeHost struct {
 	pushSHA    string
 	prErr      error
 	checksErr  error
+	commentErr error
 }
 
 type push struct {
@@ -122,6 +123,9 @@ func (f *fakeHost) RerunFailedJobs(_ context.Context, id int64) error {
 }
 
 func (f *fakeHost) Comment(_ context.Context, _ int, body string) error {
+	if f.commentErr != nil {
+		return f.commentErr
+	}
 	f.comments = append(f.comments, body)
 	return nil
 }

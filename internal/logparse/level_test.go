@@ -36,6 +36,10 @@ func TestDetectLevel(t *testing.T) {
 		{"json levelname", nil, `{"levelname":"ERROR"}`, "error"},
 		{"json flat log.level", nil, `{"log.level":"error"}`, "error"},
 		{"json nested log.level", nil, `{"log":{"level":"error"}}`, "error"},
+		{"pino numeric error", nil, `{"level":50,"msg":"x"}`, "error"},
+		{"pino numeric fatal", nil, `{"level":60,"msg":"x"}`, "critical"},
+		{"pino numeric warn", nil, `{"level":40,"msg":"x"}`, "warn"},
+		{"pino numeric info", nil, `{"level":30,"msg":"x"}`, "info"},
 		{"invalid json falls through", nil, `{oops ERROR`, "error"},
 
 		// logfmt

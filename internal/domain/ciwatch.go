@@ -28,6 +28,7 @@ type CIWatch struct {
 	Branch    string
 	LastSHA   string // tailfix's latest commit on Branch; any other head means a human pushed
 	Attempts  int
+	Failures  int  // consecutive visits that failed after spending an LLM call
 	RerunDone bool // the one re-run for LastSHA is used
 	State     string
 	StartedAt time.Time

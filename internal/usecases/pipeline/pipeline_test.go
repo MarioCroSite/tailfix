@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -277,6 +278,7 @@ func TestPipelineRejectsForbiddenEdit(t *testing.T) {
 	assert.NotContains(t, llm.patchRequests()[0].User, "run: test", "forbidden files must not be offered as editable context")
 }
 
+// Budgets include the thinking that current models always do.
 func TestPipelineSetsMaxTokens(t *testing.T) {
 	llm := &scriptedLLM{triage: actionable, analysis: analysisJSON("src/A.java"), patches: []any{patchJSON(validEdit)}}
 	_, _, err := run(t, llm, javaIncident())
@@ -285,7 +287,7 @@ func TestPipelineSetsMaxTokens(t *testing.T) {
 	for _, r := range llm.requests {
 		got[r.SchemaName] = r.MaxTokens
 	}
-	assert.Equal(t, map[string]int{"TriageResult": 1024, "Analysis": 2048, "Patch": 8192}, got)
+	assert.Equal(t, map[string]int{"TriageResult": 8192, "Analysis": 8192, "Patch": 16000}, got)
 }
 
 type fenceLLM struct{ scriptedLLM }
@@ -466,4 +468,28 @@ func TestPipelineRejectsTestModification(t *testing.T) {
 	require.Len(t, reqs, 2)
 	assert.Contains(t, reqs[1].User, "must not change")
 	assert.Contains(t, reqs[0].System, "Never modify or delete existing test code")
+}
+
+// GitHub rejects titles over 256 characters, which would fail the run forever.
+func TestPipelineTitleIsOneBoundedLine(t *testing.T) {
+	long := "fix: guard\n" + strings.Repeat("é", 400)
+	b, _ := json.Marshal(domain.Patch{Edits: []domain.FileEdit{validEdit}, PRTitle: long, PRBody: "b"})
+	llm := &scriptedLLM{triage: actionable, analysis: analysisJSON("src/A.java"), patches: []any{string(b)}}
+	target, _, _, err := runWith(t, llm, javaIncident(), testPublish)
+	require.NoError(t, err)
+	title := target.lastPatch.PRTitle
+	assert.True(t, strings.HasPrefix(title, "[PAY-3f9a1c] fix: guard é"), title)
+	assert.NotContains(t, title, "\n")
+	assert.LessOrEqual(t, utf8.RuneCountInString(title), 256)
+}
+
+func TestIssueSampleIsNotCutInsideACharacter(t *testing.T) {
+	inc := testIncident()
+	inc.Events[0].Message = "x" + strings.Repeat("é", 4000)
+	tracker := &captureTracker{}
+	llm := &scriptedLLM{triage: `{"actionable":false,"severity":"low","summary":"s"}`}
+	_, _, _, err := runWith(t, llm, inc, testPublish, pipeline.WithIssueTracker(tracker))
+	require.NoError(t, err)
+	require.Len(t, tracker.issues, 1)
+	assert.True(t, utf8.ValidString(tracker.issues[0].Body))
 }

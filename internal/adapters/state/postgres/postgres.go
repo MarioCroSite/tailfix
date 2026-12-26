@@ -306,7 +306,7 @@ func (s *Store) TryLockSignature(ctx context.Context, repo, sig string) (func(),
 	return l.Release, true, nil
 }
 
-const watchColumns = `repo, pr_number, signature, branch, last_sha, attempts, rerun_done, state, started_at, checked_at, history, head_since`
+const watchColumns = `repo, pr_number, signature, branch, last_sha, attempts, rerun_done, state, started_at, checked_at, history, head_since, failures`
 
 func watchArgs(w domain.CIWatch) ([]any, error) {
 	history, err := json.Marshal(w.History)
@@ -314,7 +314,7 @@ func watchArgs(w domain.CIWatch) ([]any, error) {
 		return nil, fmt.Errorf("postgres: encode watch history: %w", err)
 	}
 	return []any{w.Repo, w.PRNumber, w.Signature, w.Branch, w.LastSHA, w.Attempts, w.RerunDone, w.State, w.StartedAt,
-		nullTime(w.CheckedAt), history, nullTime(w.HeadSince)}, nil
+		nullTime(w.CheckedAt), history, nullTime(w.HeadSince), w.Failures}, nil
 }
 
 // nullTime stores an unset time as NULL.
@@ -331,7 +331,7 @@ func (s *Store) CreateWatchIfAbsent(ctx context.Context, w domain.CIWatch) (bool
 		return false, err
 	}
 	tag, err := s.pool.Exec(ctx, `INSERT INTO ci_watches (`+watchColumns+`)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) ON CONFLICT (repo, pr_number) DO NOTHING`, args...)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) ON CONFLICT (repo, pr_number) DO NOTHING`, args...)
 	if err != nil {
 		return false, fmt.Errorf("postgres: create watch: %w", err)
 	}
@@ -344,11 +344,12 @@ func (s *Store) SaveWatch(ctx context.Context, w domain.CIWatch) error {
 		return err
 	}
 	_, err = s.pool.Exec(ctx, `INSERT INTO ci_watches (`+watchColumns+`)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 		ON CONFLICT (repo, pr_number) DO UPDATE SET signature = EXCLUDED.signature, branch = EXCLUDED.branch,
 			last_sha = EXCLUDED.last_sha, attempts = EXCLUDED.attempts, rerun_done = EXCLUDED.rerun_done,
 			state = EXCLUDED.state, started_at = EXCLUDED.started_at, checked_at = EXCLUDED.checked_at,
-			history = EXCLUDED.history, head_since = EXCLUDED.head_since`, args...)
+			history = EXCLUDED.history, head_since = EXCLUDED.head_since,
+			failures = EXCLUDED.failures`, args...)
 	if err != nil {
 		return fmt.Errorf("postgres: save watch: %w", err)
 	}
@@ -367,7 +368,7 @@ func (s *Store) Watches(ctx context.Context, state string) ([]domain.CIWatch, er
 		var checked, headSince *time.Time
 		var history []byte
 		if err := rows.Scan(&w.Repo, &w.PRNumber, &w.Signature, &w.Branch, &w.LastSHA, &w.Attempts, &w.RerunDone,
-			&w.State, &w.StartedAt, &checked, &history, &headSince); err != nil {
+			&w.State, &w.StartedAt, &checked, &history, &headSince, &w.Failures); err != nil {
 			return nil, fmt.Errorf("postgres: watches: %w", err)
 		}
 		if checked != nil {

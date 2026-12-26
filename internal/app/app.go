@@ -150,7 +150,7 @@ func Run(ctx context.Context, cfgPath string) error {
 	routes := make(map[string]*route)
 	ownQuery := make(map[string]bool)
 	for _, t := range cfg.Targets {
-		owner, repo, parseErr := config.ParseRepoURL(t.RepoURL)
+		owner, repo, parseErr := config.ParseRepoURL(t.RepoURL, cfg.SCM.BaseURL)
 		if parseErr != nil {
 			return fmt.Errorf("parse repo_url for service %q: %w", t.Service, parseErr)
 		}
@@ -207,6 +207,7 @@ func Run(ctx context.Context, cfgPath string) error {
 	}
 	poll := newPoller(store, func(repo string) visitor { return ciWatchers[repo] },
 		cfg.CI.PollInterval, disp.sem, time.Now, logger)
+	poll.visitTimeout = cfg.Pipeline.Timeout
 
 	var wg sync.WaitGroup
 	// runWorker forwards error events from src to the dispatcher.

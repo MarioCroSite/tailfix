@@ -65,7 +65,7 @@ func (o *PROpener) getCached(ctx context.Context, op, u string, out any) error {
 			o.etagMu.Unlock()
 		}
 	default:
-		return &resilience.HTTPError{Op: "github " + op, StatusCode: resp.StatusCode}
+		return resilience.NewHTTPError("github "+op, resp)
 	}
 	if err := json.Unmarshal(body, out); err != nil {
 		return fmt.Errorf("github %s: decode response: %w", op, err)
@@ -136,22 +136,28 @@ func (o *PROpener) Checks(ctx context.Context, sha string) ([]ports.CheckResult,
 		}
 	}
 
-	var status struct {
-		Statuses []struct {
-			Context     string `json:"context"`
-			State       string `json:"state"`
-			Description string `json:"description"`
-		} `json:"statuses"`
-	}
-	if err := o.getCached(ctx, "get combined status", o.repoURL("commits", sha, "status"), &status); err != nil {
-		return nil, err
-	}
-	for _, st := range status.Statuses {
-		res := ports.CheckResult{Name: st.Context, Completed: st.State != "pending", Summary: st.Description}
-		if res.Completed {
-			res.Conclusion = st.State
+	for page := 1; ; page++ {
+		var status struct {
+			Statuses []struct {
+				Context     string `json:"context"`
+				State       string `json:"state"`
+				Description string `json:"description"`
+			} `json:"statuses"`
 		}
-		out = append(out, res)
+		q := url.Values{"per_page": {"100"}, "page": {strconv.Itoa(page)}}
+		if err := o.getCached(ctx, "get combined status", o.repoURL("commits", sha, "status")+"?"+q.Encode(), &status); err != nil {
+			return nil, err
+		}
+		for _, st := range status.Statuses {
+			res := ports.CheckResult{Name: st.Context, Completed: st.State != "pending", Summary: st.Description}
+			if res.Completed {
+				res.Conclusion = st.State
+			}
+			out = append(out, res)
+		}
+		if len(status.Statuses) < 100 {
+			break
+		}
 	}
 	return out, nil
 }
@@ -186,7 +192,7 @@ func (o *PROpener) PRFiles(ctx context.Context, number int) ([]ports.PRFile, err
 	return out, nil
 }
 
-// JobLog downloads a GitHub Actions job log. GitHub answers with a redirect to
+// JobLog downloads a GitHub Actions job log, "" when none exists. GitHub answers with a redirect to
 // short-lived storage; the token is not forwarded there.
 func (o *PROpener) JobLog(ctx context.Context, jobID int64) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, o.repoURL("actions", "jobs", strconv.FormatInt(jobID, 10), "logs"), nil)
@@ -204,8 +210,12 @@ func (o *PROpener) JobLog(ctx context.Context, jobID int64) (string, error) {
 		return "", fmt.Errorf("github job log: %w", err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", &resilience.HTTPError{Op: "github job log", StatusCode: resp.StatusCode}
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusNotFound, http.StatusGone:
+		return "", nil // the job never started or its log expired
+	default:
+		return "", resilience.NewHTTPError("github job log", resp)
 	}
 	b, err := readTail(resp.Body, maxJobLogBytes)
 	if err != nil {
@@ -280,16 +290,11 @@ func (o *PROpener) PushCommit(ctx context.Context, branch, parentSHA string, fil
 	if _, err := o.doJSON(ctx, "get parent commit", http.MethodGet, o.repoURL("git", "commits", parentSHA), nil, &parent, http.StatusOK); err != nil {
 		return "", err
 	}
-	paths := sortedPaths(files)
-	entries := make([]map[string]string, 0, len(paths))
-	for _, p := range paths {
-		entries = append(entries, map[string]string{"path": p, "mode": "100644", "type": "blob", "content": files[p]})
-	}
 	var tree, commit struct {
 		SHA string `json:"sha"`
 	}
 	if _, err := o.doJSON(ctx, "create tree", http.MethodPost, o.repoURL("git", "trees"),
-		map[string]any{"base_tree": parent.Tree.SHA, "tree": entries}, &tree, http.StatusCreated); err != nil {
+		map[string]any{"base_tree": parent.Tree.SHA, "tree": o.treeEntries(files)}, &tree, http.StatusCreated); err != nil {
 		return "", err
 	}
 	if _, err := o.doJSON(ctx, "create commit", http.MethodPost, o.repoURL("git", "commits"),

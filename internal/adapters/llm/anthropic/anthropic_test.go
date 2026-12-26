@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,11 +29,12 @@ func writeJSON(w http.ResponseWriter, v any) {
 	json.NewEncoder(w).Encode(v) //nolint:errcheck
 }
 
-func toolUseResponse(stopReason string) map[string]any {
+func structuredReply(stopReason string) map[string]any {
 	return map[string]any{
 		"stop_reason": stopReason,
 		"content": []map[string]any{
-			{"type": "tool_use", "name": "Patch", "input": map[string]any{"edits": []any{}}},
+			{"type": "thinking", "thinking": "", "signature": "s"},
+			{"type": "text", "text": `{"edits":[]}`},
 		},
 	}
 }
@@ -48,7 +50,7 @@ func TestCompleteSendsMaxTokens(t *testing.T) {
 		var body map[string]any
 		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
-			writeJSON(w, toolUseResponse("tool_use"))
+			writeJSON(w, structuredReply("end_turn"))
 		}))
 		_, err := newProvider(t, "k", ts.URL).Complete(context.Background(), ports.LLMRequest{
 			User: "x", Schema: objectSchema, SchemaName: "Patch", MaxTokens: tc.requested,
@@ -61,7 +63,7 @@ func TestCompleteSendsMaxTokens(t *testing.T) {
 
 func TestCompleteTruncatedReturnsErrOutputTruncated(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, toolUseResponse("max_tokens"))
+		writeJSON(w, structuredReply("max_tokens"))
 	}))
 	defer ts.Close()
 
@@ -202,55 +204,74 @@ func TestNewDefaultsModel(t *testing.T) {
 	assert.Equal(t, "claude-opus-5-5", body["model"])
 }
 
-func TestCompleteStructuredReturnsToolUseContent(t *testing.T) {
+// Claude 5.5+ models reject a forced tool_choice with a 400, so structured
+// output must be requested through output_config.format.
+func TestCompleteStructuredUsesOutputConfig(t *testing.T) {
+	var body map[string]any
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"content": []map[string]interface{}{
-				{
-					"type":  "tool_use",
-					"name":  "TriageResult",
-					"input": map[string]interface{}{"actionable": true, "severity": "high"},
-				},
-			},
-		})
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		writeJSON(w, structuredReply("end_turn"))
 	}))
 	defer ts.Close()
 
-	schema := map[string]any{
-		"type": "object",
-		"properties": map[string]any{
-			"actionable": map[string]any{"type": "boolean"},
-			"severity":   map[string]any{"type": "string"},
-		},
-	}
-	p := newProvider(t, "test-key", ts.URL)
-	resp, err := p.Complete(context.Background(), ports.LLMRequest{
-		System:     "You are an SRE triage agent.",
-		User:       "incident data",
-		Schema:     schema,
-		SchemaName: "TriageResult",
+	resp, err := newProvider(t, "k", ts.URL).Complete(context.Background(), ports.LLMRequest{
+		User: "x", Schema: objectSchema, SchemaName: "Patch",
 	})
 	require.NoError(t, err)
-	assert.Contains(t, resp.Content, "actionable")
+	assert.JSONEq(t, `{"edits":[]}`, resp.Content, "the thinking block is skipped")
+	assert.NotContains(t, body, "tool_choice")
+	assert.NotContains(t, body, "tools")
+	assert.Equal(t, map[string]any{"format": map[string]any{"type": "json_schema", "schema": map[string]any{"type": "object"}}}, body["output_config"])
 }
 
-func TestCompleteStructuredErrorsOnMissingToolUseBlock(t *testing.T) {
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"content": []map[string]interface{}{
-				{"type": "text", "text": "no tool use here"},
-			},
-		})
+func TestCompletePlainSkipsThinkingBlock(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, map[string]any{"content": []map[string]any{
+			{"type": "thinking", "thinking": ""}, {"type": "text", "text": "answer"},
+		}})
 	}))
 	defer ts.Close()
+	resp, err := newProvider(t, "k", ts.URL).Complete(context.Background(), ports.LLMRequest{User: "x"})
+	require.NoError(t, err)
+	assert.Equal(t, "answer", resp.Content)
+}
 
-	schema := map[string]any{"type": "object"}
-	p := newProvider(t, "test-key", ts.URL)
-	_, err := p.Complete(context.Background(), ports.LLMRequest{
-		System: "test", User: "test", Schema: schema, SchemaName: "output",
+func TestCompleteRefusalIsAnError(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, structuredReply("refusal"))
+	}))
+	defer ts.Close()
+	_, err := newProvider(t, "k", ts.URL).Complete(context.Background(), ports.LLMRequest{User: "x", Schema: objectSchema})
+	assert.ErrorContains(t, err, "refus")
+}
+
+func TestCompleteHTTPErrorCarriesAPIMessage(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		writeJSON(w, map[string]any{"type": "error", "error": map[string]any{"type": "invalid_request_error", "message": "model not found"}})
+	}))
+	defer ts.Close()
+	_, err := newProvider(t, "k", ts.URL).Complete(context.Background(), ports.LLMRequest{User: "x"})
+	assert.ErrorContains(t, err, "anthropic returned 400: model not found")
+}
+
+// A timed-out call may have been billed in full; repeating it multiplies the
+// cost and holds a pipeline slot for minutes.
+func TestTimeoutIsNotRetried(t *testing.T) {
+	var calls atomic.Int32
+	release := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		calls.Add(1)
+		<-release
+	}))
+	defer ts.Close()
+	defer close(release)
+	p := newProvider(t, "k", ts.URL)
+	p.WithResilience(resilience.Config{
+		Retry:   resilience.RetryConfig{Enabled: true, MaxRetries: 3, InitialDelay: time.Millisecond},
+		Timeout: resilience.TimeoutConfig{Enabled: true, Timeout: 50 * time.Millisecond},
 	})
+	_, err := p.Complete(context.Background(), ports.LLMRequest{User: "x"})
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "no tool_use block")
+	assert.EqualValues(t, 1, calls.Load())
 }

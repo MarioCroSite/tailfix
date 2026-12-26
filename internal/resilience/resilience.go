@@ -27,6 +27,9 @@ type RetryConfig struct {
 	MaxDelay      time.Duration `yaml:"max_delay"`
 	BackoffFactor float64       `yaml:"backoff_factor"`
 	JitterFactor  float64       `yaml:"jitter_factor"`
+	// SkipTimeouts stops retries after a timed-out attempt; adapters set it
+	// when an attempt is long and billed.
+	SkipTimeouts bool `yaml:"-"`
 }
 
 // CircuitBreakerConfig configures the circuit breaker.
@@ -130,7 +133,7 @@ func newRetry[T any](c RetryConfig) failsafe.Policy[T] {
 	}
 	b := retrypolicy.NewBuilder[T]().
 		WithMaxRetries(c.MaxRetries).
-		HandleIf(func(_ T, err error) bool { return IsRetryable(err) })
+		HandleIf(func(_ T, err error) bool { return IsRetryable(err) && !(c.SkipTimeouts && IsTimeout(err)) })
 	if c.InitialDelay > 0 && c.MaxDelay >= c.InitialDelay {
 		factor := c.BackoffFactor
 		if factor <= 1 {

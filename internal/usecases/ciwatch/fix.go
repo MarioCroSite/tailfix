@@ -15,7 +15,7 @@ import (
 	"tailfix/internal/repomap"
 )
 
-const fixMaxTokens = 8192
+const fixMaxTokens = 16000 // includes the model's thinking
 
 var patchSchema = mustSchema[domain.Patch]()
 

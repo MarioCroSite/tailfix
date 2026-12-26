@@ -10,11 +10,13 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"tailfix/internal/adapters/scm/github"
 	"tailfix/internal/ports"
+	"tailfix/internal/resilience"
 )
 
 // ciServer routes exact "METHOD path" keys to handlers and records requests.
@@ -320,4 +322,83 @@ func TestJobLogKeepsOnlyTheTail(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, log, 1000)
 	assert.True(t, strings.HasSuffix(log, "FAIL at the end"))
+}
+
+func TestChecksPaginatesStatuses(t *testing.T) {
+	_, o := newCIServer(t, map[string]http.HandlerFunc{
+		"GET /repos/o/r/commits/h1/check-runs": jsonReply(map[string]any{"total_count": 0, "check_runs": []any{}}),
+		"GET /repos/o/r/commits/h1/status": func(w http.ResponseWriter, r *http.Request) {
+			n, state := 100, "success"
+			if r.URL.Query().Get("page") == "2" {
+				n, state = 1, "failure"
+			}
+			statuses := make([]any, n)
+			for i := range statuses {
+				statuses[i] = map[string]any{"context": fmt.Sprintf("s%d", i), "state": state}
+			}
+			jsonReply(map[string]any{"total_count": 101, "statuses": statuses})(w, r)
+		},
+	})
+	checks, err := o.Checks(context.Background(), "h1")
+	require.NoError(t, err)
+	require.Len(t, checks, 101)
+	assert.Equal(t, "failure", checks[100].Conclusion)
+}
+
+func TestJobLogMissingIsEmpty(t *testing.T) {
+	for _, status := range []int{http.StatusNotFound, http.StatusGone} {
+		_, o := newCIServer(t, map[string]http.HandlerFunc{
+			"GET /repos/o/r/actions/jobs/9/logs": func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) },
+		})
+		log, err := o.JobLog(context.Background(), 9)
+		require.NoError(t, err, "an expired log must not block the watch")
+		assert.Empty(t, log)
+	}
+}
+
+func TestPushCommitKeepsExecutableBit(t *testing.T) {
+	captured := map[string]map[string]any{}
+	routes := pushRoutes(http.StatusOK, captured)
+	routes["GET /repos/o/r/git/trees/main"] = jsonReply(map[string]any{"tree": []any{
+		map[string]any{"path": "bin/run.py", "type": "blob", "mode": "100755"},
+		map[string]any{"path": "a.py", "type": "blob", "mode": "100644"},
+		map[string]any{"path": "link.py", "type": "blob", "mode": "120000"},
+	}})
+	_, o := newCIServer(t, routes)
+	paths, _, err := o.ListFiles(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, []string{"bin/run.py", "a.py"}, paths, "symlinks are not editable files")
+	_, err = o.PushCommit(context.Background(), "bug/x", "p1", map[string]string{"bin/run.py": "x", "a.py": "y"}, "m")
+	require.NoError(t, err)
+	entries := captured["tree"]["tree"].([]any)
+	assert.Equal(t, "100644", entries[0].(map[string]any)["mode"])
+	assert.Equal(t, "100755", entries[1].(map[string]any)["mode"])
+}
+
+func TestDedupLookupsAreRetried(t *testing.T) {
+	calls := 0
+	_, o := newCIServer(t, map[string]http.HandlerFunc{
+		"GET /repos/o/r/issues/7": func(w http.ResponseWriter, r *http.Request) {
+			if calls++; calls == 1 {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			jsonReply(map[string]any{"number": 7, "state": "open"})(w, r)
+		},
+	})
+	o.WithResilience(resilience.Config{Retry: resilience.RetryConfig{Enabled: true, MaxRetries: 2, InitialDelay: time.Millisecond}})
+	items, err := o.GetItems(context.Background(), []int{7})
+	require.NoError(t, err)
+	assert.Len(t, items, 1)
+}
+
+func TestErrorsCarryGitHubMessage(t *testing.T) {
+	_, o := newCIServer(t, map[string]http.HandlerFunc{
+		"GET /repos/o/r/pulls/1/files": func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+			w.Write([]byte(`{"message":"Resource not accessible by personal access token"}`)) //nolint:errcheck
+		},
+	})
+	_, err := o.PRFiles(context.Background(), 1)
+	assert.ErrorContains(t, err, "403: Resource not accessible")
 }

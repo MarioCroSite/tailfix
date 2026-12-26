@@ -16,7 +16,11 @@ type visitor interface {
 	Visit(ctx context.Context, w domain.CIWatch) (domain.CIWatch, error)
 }
 
-// poller visits active CI watches at most once per interval each.
+// maxBackoffShift caps the wait between visits at 32 intervals.
+const maxBackoffShift = 5
+
+// poller visits active CI watches at most once per interval each, doubling the
+// wait for every consecutive failure that cost an LLM call.
 type poller struct {
 	store    ports.StateStore
 	visitors func(repo string) visitor // nil visitor: repo has no CI watching
@@ -26,12 +30,18 @@ type poller struct {
 	log      *slog.Logger
 	wg       sync.WaitGroup
 
+	visitTimeout time.Duration // 0 = unbounded
+
 	mu       sync.Mutex
 	inFlight map[string]bool // repo#pr being visited by this process
 }
 
 func newPoller(store ports.StateStore, visitors func(string) visitor, interval time.Duration, sem chan struct{}, now func() time.Time, log *slog.Logger) *poller {
 	return &poller{store: store, visitors: visitors, interval: interval, sem: sem, now: now, log: log, inFlight: map[string]bool{}}
+}
+
+func (p *poller) due(w domain.CIWatch, now time.Time) bool {
+	return w.CheckedAt.IsZero() || now.Sub(w.CheckedAt) >= p.interval<<min(w.Failures, maxBackoffShift)
 }
 
 // tick starts a visit for every watch that is due.
@@ -43,7 +53,7 @@ func (p *poller) tick(ctx context.Context) {
 	}
 	now := p.now()
 	for _, w := range watches {
-		if !w.CheckedAt.IsZero() && now.Sub(w.CheckedAt) < p.interval {
+		if !p.due(w, now) {
 			continue
 		}
 		v := p.visitors(w.Repo)
@@ -93,11 +103,17 @@ func (p *poller) visit(ctx context.Context, v visitor, listed domain.CIWatch) {
 		log.Warn("re-read CI watch", "err", err)
 		return
 	}
-	if !found || (!w.CheckedAt.IsZero() && p.now().Sub(w.CheckedAt) < p.interval) {
+	if !found || !p.due(w, p.now()) {
 		return
 	}
 
-	updated, err := v.Visit(ctx, w)
+	visitCtx := ctx
+	if p.visitTimeout > 0 {
+		var cancelVisit context.CancelFunc
+		visitCtx, cancelVisit = context.WithTimeout(ctx, p.visitTimeout)
+		defer cancelVisit()
+	}
+	updated, err := v.Visit(visitCtx, w)
 	if err != nil {
 		log.Warn("CI watch visit failed, will retry", "err", err)
 	}

@@ -14,6 +14,8 @@ func TestIsTestFile(t *testing.T) {
 		"src/test/java/a/UserServiceTest.java", "app/UserServiceTest.kt", "web/src/cart.test.ts",
 		"web/src/cart.spec.tsx", "web/__tests__/x.js", "billing/test_charge.py", "billing/charge_test.py",
 		"internal/x/handler_test.go", "tests/integration/a.py", "src/a/UserServiceTests.java",
+		"web/src/Cart.test.jsx", "web/src/Cart.spec.jsx", "app/OrderTests.kt", "src/integrationTest/java/a/Flow.java",
+		"app/src/androidTest/java/a/Ui.kt", "svc/src/a/OrderFlowIT.java", "web/e2e/cart.cy.ts", "billing/conftest.py",
 	}
 	for _, p := range tests {
 		assert.True(t, patch.IsTestFile(p), p)

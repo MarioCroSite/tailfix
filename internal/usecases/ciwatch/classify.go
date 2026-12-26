@@ -12,9 +12,10 @@ import (
 	"tailfix/internal/ports"
 )
 
+// Output budgets; they include the model's thinking.
 const (
-	classifyMaxTokens = 1024
-	suggestMaxTokens  = 512
+	classifyMaxTokens = 8192
+	suggestMaxTokens  = 8192
 )
 
 // Failure is one failed check with its log excerpt ("" when no log exists).

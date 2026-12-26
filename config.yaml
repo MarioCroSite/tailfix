@@ -44,5 +44,5 @@ scm:
 #   max_attempts: 3       # CI fix commits per PR
 
 # pipeline:
-#   timeout: 10m
+#   timeout: 15m
 #   remediation_attempts: 2

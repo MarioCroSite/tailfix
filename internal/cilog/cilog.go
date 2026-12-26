@@ -59,7 +59,7 @@ func Excerpt(raw string) string {
 	}
 	text := sanitizer.Redact(strings.Join(all[start:end], "\n"))
 	if len(text) > maxBytes {
-		text = text[:maxBytes]
+		text = strings.ToValidUTF8(text[:maxBytes], "")
 		if i := strings.LastIndexByte(text, '\n'); i > 0 {
 			text = text[:i]
 		}

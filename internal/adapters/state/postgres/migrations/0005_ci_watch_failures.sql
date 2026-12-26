@@ -1,0 +1,1 @@
+ALTER TABLE ci_watches ADD COLUMN failures INT NOT NULL DEFAULT 0;

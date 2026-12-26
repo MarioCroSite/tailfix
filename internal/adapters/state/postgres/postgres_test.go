@@ -109,7 +109,7 @@ func TestWatchArgsEncodesHistoryAndZeroCheckedAt(t *testing.T) {
 		History: []domain.CIAttempt{{Attempt: 1, Cause: "c"}}}
 	args, err := watchArgs(w)
 	require.NoError(t, err)
-	require.Len(t, args, 12)
+	require.Len(t, args, 13)
 	assert.Nil(t, args[11], "an unset head_since is stored as NULL")
 	assert.Nil(t, args[9], "an unset checked_at is stored as NULL")
 	assert.Contains(t, string(args[10].([]byte)), `"cause":"c"`)

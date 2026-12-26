@@ -74,7 +74,7 @@ func editsReplyFor(path, oldText, newText string) patchReply {
 	}}
 }
 
-// fakeAnthropic answers /v1/messages by tool_choice name. With no scripted
+// fakeAnthropic answers /v1/messages by the requested output schema. With no scripted
 // patches it fixes whichever known file the prompt is about.
 type fakeAnthropic struct {
 	mu            sync.Mutex
@@ -92,12 +92,30 @@ func (f *fakeAnthropic) callCount(name string) int {
 func (f *fakeAnthropic) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	raw, _ := io.ReadAll(r.Body)
 	var req struct {
-		ToolChoice struct {
-			Name string `json:"name"`
-		} `json:"tool_choice"`
+		ToolChoice   any `json:"tool_choice"`
+		OutputConfig struct {
+			Format struct {
+				Schema struct {
+					Properties map[string]any `json:"properties"`
+				} `json:"schema"`
+			} `json:"format"`
+		} `json:"output_config"`
 	}
 	json.Unmarshal(raw, &req) //nolint:errcheck
-	name := req.ToolChoice.Name
+	if req.ToolChoice != nil {
+		// Like Claude 5.5+ models, which do not support forced tool use.
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	name := ""
+	for property, schema := range map[string]string{
+		"actionable": "TriageResult", "root_cause": "Analysis", "edits": "Patch",
+		"caused_by_change": "CIClassification", "suggestion": "CISuggestion",
+	} {
+		if _, ok := req.OutputConfig.Format.Schema.Properties[property]; ok {
+			name = schema
+		}
+	}
 
 	f.mu.Lock()
 	if f.calls == nil {
@@ -107,7 +125,7 @@ func (f *fakeAnthropic) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.calls[name]++
 	f.mu.Unlock()
 
-	stop := "tool_use"
+	stop := "end_turn"
 	var input map[string]any
 	switch name {
 	case "TriageResult":
@@ -137,10 +155,11 @@ func (f *fakeAnthropic) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			input = map[string]any{}
 		}
 	}
+	text, _ := json.Marshal(input)
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
 		"stop_reason": stop,
-		"content":     []map[string]any{{"type": "tool_use", "name": name, "input": input}},
+		"content":     []map[string]any{{"type": "thinking", "thinking": ""}, {"type": "text", "text": string(text)}},
 	})
 }
 

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -15,10 +16,11 @@ import (
 const (
 	defaultModel     = "claude-opus-5-5"
 	defaultBaseURL   = "https://api.anthropic.com"
-	defaultTimeout   = 2 * time.Minute
+	defaultTimeout   = 5 * time.Minute
 	defaultMaxTokens = 1024
 	anthropicVersion = "2023-06-01"
 	stopMaxTokens    = "max_tokens"
+	stopRefusal      = "refusal"
 )
 
 // Config holds Anthropic connection settings. Empty fields fall back to defaults.
@@ -60,8 +62,10 @@ func New(cfg Config) (*Provider, error) {
 
 // WithResilience configures the resilience stack for this provider.
 // The executor is built once and reused across calls so that the circuit breaker
-// and rate limiter retain their state.
+// and rate limiter retain their state. Timed-out calls are not retried: they
+// take minutes and may have been billed.
 func (p *Provider) WithResilience(cfg resilience.Config) *Provider {
+	cfg.Retry.SkipTimeouts = true
 	p.executor = resilience.NewExecutor[ports.LLMResponse](cfg)
 	return p
 }
@@ -76,11 +80,41 @@ func (p *Provider) Complete(ctx context.Context, req ports.LLMRequest) (ports.LL
 	return p.doComplete(ctx, req)
 }
 
+// doComplete requests structured output through output_config.format: Claude 5.5
+// and later reject a forced tool_choice, and every model supports JSON outputs.
 func (p *Provider) doComplete(ctx context.Context, req ports.LLMRequest) (ports.LLMResponse, error) {
-	if req.Schema != nil {
-		return p.doCompleteStructured(ctx, req)
+	body := messagesRequest{
+		Model:     p.model,
+		MaxTokens: maxTokens(req),
+		System:    req.System,
+		Messages:  []message{{Role: "user", Content: req.User}},
 	}
-	return p.doCompletePlain(ctx, req)
+	if req.Schema != nil {
+		body.OutputConfig = &outputConfig{Format: outputFormat{Type: "json_schema", Schema: req.Schema}}
+	}
+	resp, err := p.do(ctx, body)
+	if err != nil {
+		return ports.LLMResponse{}, err
+	}
+	defer resp.Body.Close()
+
+	var mr messagesResponse
+	if err := json.NewDecoder(resp.Body).Decode(&mr); err != nil {
+		return ports.LLMResponse{}, fmt.Errorf("decode response: %w", err)
+	}
+	switch mr.StopReason {
+	case stopMaxTokens:
+		return ports.LLMResponse{}, ports.ErrOutputTruncated
+	case stopRefusal:
+		return ports.LLMResponse{}, errors.New("anthropic: the model refused the request")
+	}
+	// Thinking blocks may precede the answer.
+	for _, block := range mr.Content {
+		if block.Type == "text" {
+			return ports.LLMResponse{Content: block.Text}, nil
+		}
+	}
+	return ports.LLMResponse{}, errors.New("empty response from anthropic: no text block")
 }
 
 // --- request/response types ---
@@ -90,50 +124,29 @@ type message struct {
 	Content string `json:"content"`
 }
 
-type plainRequest struct {
-	Model     string    `json:"model"`
-	MaxTokens int       `json:"max_tokens"`
-	System    string    `json:"system"`
-	Messages  []message `json:"messages"`
+type outputFormat struct {
+	Type   string         `json:"type"`
+	Schema map[string]any `json:"schema"`
 }
 
-type plainResponse struct {
+type outputConfig struct {
+	Format outputFormat `json:"format"`
+}
+
+type messagesRequest struct {
+	Model        string        `json:"model"`
+	MaxTokens    int           `json:"max_tokens"`
+	System       string        `json:"system,omitempty"`
+	Messages     []message     `json:"messages"`
+	OutputConfig *outputConfig `json:"output_config,omitempty"`
+}
+
+type messagesResponse struct {
 	StopReason string `json:"stop_reason"`
 	Content    []struct {
 		Type string `json:"type"`
 		Text string `json:"text"`
 	} `json:"content"`
-}
-
-type toolDef struct {
-	Name        string         `json:"name"`
-	Description string         `json:"description"`
-	InputSchema map[string]any `json:"input_schema"`
-}
-
-type toolChoice struct {
-	Type string `json:"type"`
-	Name string `json:"name"`
-}
-
-type structuredRequest struct {
-	Model      string      `json:"model"`
-	MaxTokens  int         `json:"max_tokens"`
-	System     string      `json:"system"`
-	Messages   []message   `json:"messages"`
-	Tools      []toolDef   `json:"tools,omitempty"`
-	ToolChoice *toolChoice `json:"tool_choice,omitempty"`
-}
-
-type structuredResponse struct {
-	StopReason string            `json:"stop_reason"`
-	Content    []json.RawMessage `json:"content"`
-}
-
-type toolUseBlock struct {
-	Type  string         `json:"type"`
-	Name  string         `json:"name"`
-	Input map[string]any `json:"input"`
 }
 
 // do executes a POST to /v1/messages, checks the status, and returns the open response body.
@@ -156,76 +169,10 @@ func (p *Provider) do(ctx context.Context, body any) (*http.Response, error) {
 		return nil, fmt.Errorf("anthropic request: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		resp.Body.Close()
-		return nil, &resilience.HTTPError{Op: "anthropic", StatusCode: resp.StatusCode}
+		defer resp.Body.Close()
+		return nil, resilience.NewHTTPError("anthropic", resp)
 	}
 	return resp, nil
-}
-
-func (p *Provider) doCompletePlain(ctx context.Context, req ports.LLMRequest) (ports.LLMResponse, error) {
-	resp, err := p.do(ctx, plainRequest{
-		Model:     p.model,
-		MaxTokens: maxTokens(req),
-		System:    req.System,
-		Messages:  []message{{Role: "user", Content: req.User}},
-	})
-	if err != nil {
-		return ports.LLMResponse{}, err
-	}
-	defer resp.Body.Close()
-
-	var mr plainResponse
-	if err := json.NewDecoder(resp.Body).Decode(&mr); err != nil {
-		return ports.LLMResponse{}, fmt.Errorf("decode response: %w", err)
-	}
-	if mr.StopReason == stopMaxTokens {
-		return ports.LLMResponse{}, ports.ErrOutputTruncated
-	}
-	if len(mr.Content) == 0 {
-		return ports.LLMResponse{}, fmt.Errorf("empty response from anthropic")
-	}
-	return ports.LLMResponse{Content: mr.Content[0].Text}, nil
-}
-
-func (p *Provider) doCompleteStructured(ctx context.Context, req ports.LLMRequest) (ports.LLMResponse, error) {
-	name := req.SchemaName
-	if name == "" {
-		name = "output"
-	}
-	resp, err := p.do(ctx, structuredRequest{
-		Model:      p.model,
-		MaxTokens:  maxTokens(req),
-		System:     req.System,
-		Messages:   []message{{Role: "user", Content: req.User}},
-		Tools:      []toolDef{{Name: name, Description: "Structured output", InputSchema: req.Schema}},
-		ToolChoice: &toolChoice{Type: "tool", Name: name},
-	})
-	if err != nil {
-		return ports.LLMResponse{}, err
-	}
-	defer resp.Body.Close()
-
-	var mr structuredResponse
-	if err := json.NewDecoder(resp.Body).Decode(&mr); err != nil {
-		return ports.LLMResponse{}, fmt.Errorf("decode response: %w", err)
-	}
-	if mr.StopReason == stopMaxTokens {
-		return ports.LLMResponse{}, ports.ErrOutputTruncated
-	}
-	for _, raw := range mr.Content {
-		var block toolUseBlock
-		if err := json.Unmarshal(raw, &block); err != nil {
-			continue
-		}
-		if block.Type == "tool_use" {
-			b, err := json.Marshal(block.Input)
-			if err != nil {
-				return ports.LLMResponse{}, fmt.Errorf("marshal tool input: %w", err)
-			}
-			return ports.LLMResponse{Content: string(b)}, nil
-		}
-	}
-	return ports.LLMResponse{}, fmt.Errorf("no tool_use block in anthropic response")
 }
 
 func maxTokens(req ports.LLMRequest) int {

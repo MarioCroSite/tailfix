@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"tailfix/internal/cilog"
@@ -90,4 +91,8 @@ func TestFilesMentioned(t *testing.T) {
 		"internal/x/h_test.go",
 		"/app/b/c.py",
 	}, cilog.FilesMentioned(excerpt))
+}
+
+func TestExcerptIsValidUTF8WhenOneLineIsCut(t *testing.T) {
+	assert.True(t, utf8.ValidString(cilog.Excerpt("x"+strings.Repeat("é", 40000))))
 }

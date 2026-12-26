@@ -615,3 +615,25 @@ func TestCursorNotSavedPastPendingEntry(t *testing.T) {
 	require.NotEmpty(t, store.saves)
 	assert.False(t, store.saves[0].After(header), "first save %v must not pass the pending entry at %v", store.saves[0], header)
 }
+
+// Without unwrapping, every JSON error of a service normalises to the same
+// signature and only the first distinct error is ever handled.
+func TestStructuredLogsAreUnwrapped(t *testing.T) {
+	f, srv := newFakeLoki(t)
+	t0 := time.Now().Add(-time.Minute)
+	c := newClock(t0)
+	f.add(
+		entry{stream: map[string]string{"app": "a"}, ts: ns(t0.Add(time.Second)), line: `{"level":"error","msg":"db down"}`},
+		entry{stream: map[string]string{"app": "b"}, ts: ns(t0.Add(2 * time.Second)),
+			line: `{"level":"info","msg":"boom","stack":"TypeError: x\n    at add (/app/src/cart.ts:1:2)"}`},
+	)
+	cfg := baseConfig(srv.URL+"/", c)
+	events, _ := start(t, cfg)
+	time.Sleep(50 * time.Millisecond)
+	c.set(t0.Add(30 * time.Second))
+	got := collect(t, events, 2, 3*time.Second)
+	assert.Equal(t, "db down", got[0].Message)
+	assert.Equal(t, "error", got[0].Level)
+	assert.Equal(t, "boom\nTypeError: x\n    at add (/app/src/cart.ts:1:2)", got[1].Message)
+	assert.Equal(t, "error", got[1].Level, "a stack trace is an error even when logged at info")
+}

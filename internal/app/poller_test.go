@@ -162,3 +162,44 @@ func TestPollerRereadsWatchAfterLock(t *testing.T) {
 	require.Equal(t, 1, v.count())
 	assert.Equal(t, "new", v.visits[0].LastSHA)
 }
+
+func TestPollerBacksOffAfterFailures(t *testing.T) {
+	now := time.Date(2026, 10, 25, 21, 0, 0, 0, time.UTC)
+	cases := []struct {
+		failures int
+		checked  time.Duration // ago
+		want     int
+	}{{0, time.Minute, 1}, {1, time.Minute, 0}, {1, 2 * time.Minute, 1}, {4, 15 * time.Minute, 0}, {4, 16 * time.Minute, 1}}
+	for _, tc := range cases {
+		store := memory.New()
+		require.NoError(t, store.SaveWatch(context.Background(), domain.CIWatch{Repo: "o/r", PRNumber: 7, State: domain.WatchWatching,
+			Failures: tc.failures, CheckedAt: now.Add(-tc.checked)}))
+		v := &fakeVisitor{}
+		p := newTestPoller(store, v, &testClock{t: now})
+		p.tick(context.Background())
+		p.wait()
+		assert.Equal(t, tc.want, v.count(), "%d failures, checked %s ago", tc.failures, tc.checked)
+	}
+}
+
+type deadlineVisitor struct {
+	fakeVisitor
+	hasDeadline bool
+}
+
+func (d *deadlineVisitor) Visit(ctx context.Context, w domain.CIWatch) (domain.CIWatch, error) {
+	_, d.hasDeadline = ctx.Deadline()
+	return d.fakeVisitor.Visit(ctx, w)
+}
+
+func TestPollerBoundsAVisit(t *testing.T) {
+	store := memory.New()
+	require.NoError(t, store.SaveWatch(context.Background(), domain.CIWatch{Repo: "o/r", PRNumber: 7, State: domain.WatchWatching}))
+	v := &deadlineVisitor{}
+	p := newTestPoller(store, v, &testClock{t: time.Now()})
+	p.visitTimeout = time.Minute
+	p.tick(context.Background())
+	p.wait()
+	require.Equal(t, 1, v.count())
+	assert.True(t, v.hasDeadline, "a visit holds a pipeline slot and must end")
+}

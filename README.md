@@ -6,7 +6,7 @@ Real-time SRE agent. Polls Loki for error bursts, reads the relevant source file
 Loki error burst → sanitize → detect → triage → analyse → remediate → validate → GitHub draft PR
 ```
 
-> **Status:** the core path works end-to-end. tailfix does not yet deduplicate repeated incidents, so a long outage can produce several draft PRs for the same error — see [Roadmap](#roadmap). Generated fixes are proposals: PRs are always drafts and need human review.
+> **Status:** ingest, detection, deduplication, fixes and the CI feedback loop are implemented — see [Roadmap](#roadmap). Generated fixes are proposals: PRs are always drafts and need human review.
 
 ---
 
@@ -17,7 +17,8 @@ Loki error burst → sanitize → detect → triage → analyse → remediate �
 | **Lossless Loki ingest** | Polls `query_range` and pages through every range, so no entry is dropped however many arrive; re-reads a lookback window for late entries; supports `none`, `basic` (incl. Grafana Cloud) and `bearer` auth with an optional tenant |
 | **Persistent cursor** | With `state.kind: postgres` the Loki position survives restarts, so errors logged while tailfix was down are still read; a second instance waits as a hot standby |
 | **Multiline stack traces** | Traces shipped one line per Loki entry (Java/Kotlin, Python, Go, Node) are joined back into one event |
-| **Level detection** | Error level from Loki labels, JSON, logfmt or plain text (`ERROR`, `err`, `fatal`, `SEVERE`, …); a stack trace counts as an error even when logged at `INFO`/`WARN`; non-errors are ignored |
+| **Level detection** | Error level from Loki labels, JSON, logfmt or plain text (`ERROR`, `err`, `fatal`, `SEVERE`, numeric pino/bunyan levels, …); a stack trace counts as an error even when logged at `INFO`/`WARN`; non-errors are ignored |
+| **Structured logs** | For JSON and logfmt entries tailfix works with the message, error and stack trace inside them (logback/logstash, pino, winston, zap, slog, structlog, ECS, …), so distinct errors stay distinct and escaped traces are parsed |
 | **Error signatures** | Every error gets a stable signature (service + error type + first frame in your code, line numbers ignored), so the same exception in two places is two errors and one error keeps its identity across restarts |
 | **Per-signature detection** | One incident per distinct error once it reaches `min_occurrences` within `window` (default: the first occurrence), after gathering more events for `collect_for` |
 | **PR deduplication** | GitHub is the source of truth: an open PR or issue for the signature means skip; after a merge or close the next occurrence opens a new PR that links to the previous one; the `tailfix:ignore` label silences an error |
@@ -27,12 +28,12 @@ Loki error burst → sanitize → detect → triage → analyse → remediate �
 | **Readable branches** | Configurable per team: `bug/PAY-3f9a1c-nullpointer-findbyuser`; PR titles start with `[PAY-3f9a1c]` |
 | **Concurrent ingest workers** | Each `targets:` entry with a `loki_query` gets its own goroutine + detector — multiple repos are monitored fully in parallel |
 | **Bounded pipeline concurrency** | Up to 5 LLM+GitHub pipelines run simultaneously; a channel semaphore prevents unbounded goroutine growth |
-| **Graceful shutdown** | SIGTERM drains in-flight pipelines, each bounded by `pipeline.timeout` (default 10m), before the process exits |
-| **Sensitive-data redaction** | Strips passwords, tokens, API keys, and `Authorization` headers from log messages before detection |
+| **Graceful shutdown** | SIGTERM drains in-flight pipelines, each bounded by `pipeline.timeout` (default 15m), before the process exits |
+| **Sensitive-data redaction** | Strips passwords, tokens, API keys, `Authorization` headers, URL credentials and private keys from log messages before detection |
 | **Stacktrace parsing** | Java, Kotlin, TypeScript/JavaScript, Python and Go traces → error type and frames (JVM `Caused by` root cause first), mapped onto the repository tree by longest path-suffix match |
 | **Code-aware fixes** | Fetches the source files from the stack trace and the files named by the analysis from GitHub and gives them to the LLM as context |
 | **Three-stage LLM pipeline** | Triage → root-cause analysis → remediation, each as a focused prompt with its own output budget |
-| **Structured LLM output** | All LLM calls use JSON Schema (`tool_use`) — no brittle regex parsing; truncated responses (`max_tokens`) are detected and never used |
+| **Structured LLM output** | All LLM calls use JSON Schema (`output_config.format`) — no brittle regex parsing; truncated responses (`max_tokens`) are detected and never used |
 | **Edit-based patches** | The LLM returns search/replace edits (`old_text` → `new_text`) instead of whole files; each `old_text` must match exactly once |
 | **Minimal LLM context** | The LLM receives the service name, the error pattern (first line of an error message, ≤ 120 chars, after redaction), a count summary, and source file contents — never raw log bodies |
 | **Flow ID correlation** | Every pipeline run carries a `flow_id` through all log lines for end-to-end tracing |
@@ -89,9 +90,9 @@ flowchart TD
 
 ### Stage details
 
-1. **Ingest** — Loki adapter polls `GET /loki/api/v1/query_range` every `poll_interval`, up to `now - delay`, and keeps requesting pages until a page comes back short, so bursts larger than `page_limit` are read completely. The cursor only advances after a whole range was read; a failed request is retried from the same cursor. Once a minute it also re-reads the last `lookback` window for entries that reached Loki late, dropping ones already seen. Stack-trace continuation lines are joined onto their header line per stream, the level is resolved (labels → JSON → logfmt → text, with the stack-trace override), and each entry becomes a `domain.LogEvent`. Only error-level events continue. A `flow_id` is attached to the context at the start of each incident run so every downstream log line can be correlated.
+1. **Ingest** — Loki adapter polls `GET /loki/api/v1/query_range` every `poll_interval`, up to `now - delay`, and keeps requesting pages until a page comes back short, so bursts larger than `page_limit` are read completely. The cursor only advances after a whole range was read; a failed request is retried from the same cursor. Once a minute it also re-reads the last `lookback` window for entries that reached Loki late, dropping ones already seen. Stack-trace continuation lines are joined onto their header line per stream, the level is resolved (labels → JSON → logfmt → text, with the stack-trace override), the message, error and stack trace are taken out of JSON and logfmt entries, and each entry becomes a `domain.LogEvent`. Only error-level events continue. A `flow_id` is attached to the context at the start of each incident run so every downstream log line can be correlated.
 
-2. **Sanitize** — Before the event enters the detector, `sanitizer.Redact` replaces sensitive values with `[REDACTED]`. Patterns covered: `key=value`, `"key": "value"`, `key: value`, and `Authorization: Bearer/Basic <token>`. Case-insensitive.
+2. **Sanitize** — Before the event enters the detector, `sanitizer.Redact` replaces sensitive values with `[REDACTED]`. See [Sensitive-data redaction](#sensitive-data-redaction) for the patterns.
 
 3. **Sign** — The event is routed to its target repository (`targets:` or `scm.*`). The stack trace is parsed (error type + frames), each frame is resolved onto the repository's file list (fetched from GitHub, cached 10 min) by longest path-suffix match, and the signature is hashed from the service, the error type and the first in-repo frame's file and function — or, without a frame, from the first line with numbers, IDs, timestamps and addresses replaced by `<*>`. If the file list cannot be read, events are held and retried rather than signed differently.
 
@@ -186,10 +187,10 @@ graph TD
 
 ### Prerequisites
 
-- Go 1.27+
+- Go 1.27.5+
 - A running Loki instance (or use the Docker Compose stack below)
 - An Anthropic API key
-- A GitHub fine-grained personal access token for the target repos with **Contents: read & write** and **Pull requests: read & write**
+- A GitHub fine-grained personal access token for the target repos (permissions: see [Environment variables](#environment-variables))
 
 ### Build and run
 
@@ -259,11 +260,11 @@ llm:
   kind: anthropic         # "anthropic" | "stub"
   model: claude-opus-5-5     # default
   base_url: ""            # default: https://api.anthropic.com
-  timeout: 2m             # per LLM call, also the LLM per-attempt timeout (default: 2m)
+  timeout: 5m             # per LLM call, also the LLM per-attempt timeout (default: 5m)
 
 # ── Pipeline ──────────────────────────────────────────────────────────────────
 pipeline:
-  timeout: 10m            # deadline for one incident run, also bounds shutdown drain (default: 10m)
+  timeout: 15m            # deadline for one incident run, also bounds shutdown drain (default: 15m)
   remediation_attempts: 2 # remediation calls per incident, >= 1 (default: 2)
 
 # ── CI feedback loop (GitHub Actions on tailfix's draft PRs) ──────────────────
@@ -303,7 +304,7 @@ scm:
   owner: myorg            # user or organisation; required for github
   repo: my-service        # repository name; required for github
   base_branch: main
-  base_url: ""            # default: https://api.github.com; set for GitHub Enterprise (applies to targets too)
+  base_url: ""            # default: https://api.github.com; set for GitHub Enterprise (applies to targets too, whose repo_url may then use that host)
   branch_template: "{prefix}/{team}-{signature}-{slug}"   # must contain {signature}
                           # variables: {prefix} {team} {signature} {slug} {service} {date}
   branch_prefix: bug      # default: bug
@@ -463,6 +464,7 @@ watching ──(all checks green)──────────────► p
 
 - **Is it tailfix's fault?** A check that also fails on the base branch, a cancelled/timed-out job or an infrastructure signal in the log (runner lost, network/registry timeout, disk full, OOM) is not; everything else is classified by the LLM from the log excerpt and the PR diff. When an existing test fails because it asserts the old behaviour, tailfix does not touch it — the comment names the test for a human.
 - **Both check runs and legacy commit statuses** count; tailfix never declares success while any check is red.
+- **Repeated failures do not run up costs.** When a check of the PR fails after the LLM was asked (unusable answer, timeout, rejected push), the wait before the next try doubles, and after 5 failures in a row tailfix comments and stops. LLM and GitHub outages do not count.
 - **CI that takes longer** than ~30 minutes per run may need a larger `ci.max_watch` (worst case ≈ first run + re-run + 3 × (fix run + re-run)).
 
 ---
@@ -497,8 +499,10 @@ All log messages are scrubbed before detection, so the error pattern sent to the
 | `"key": "value"` (JSON) | `{"token": "abc123"}` | `{"token": "[REDACTED]"}` |
 | `key: value` (YAML / structured log) | `api_key: sk-abc` | `api_key: [REDACTED]` |
 | Authorization header | `Authorization: Bearer eyJ...` | `Authorization: Bearer [REDACTED]` |
+| URL credentials | `postgres://app:hunter2@db/x` | `postgres://app:[REDACTED]@db/x` |
+| Known tokens anywhere | `ghp_…`, `github_pat_…`, `sk-…`, `AKIA…`, `xoxb-…`, JWTs, PEM private keys | `[REDACTED]` |
 
-Covered keys: `password`, `passwd`, `pwd`, `token`, `api_key`, `apikey`, `secret`, `credential`, `private_key`, `client_secret` (and hyphenated variants).
+Covered keys: `password`, `passwd`, `pwd`, `token`, `api_key`, `apikey`, `secret`, `credential(s)`, `passphrase`, `private_key`, `access_key`, `secret_key`, each also with a prefix (`DB_PASSWORD`, `client_secret`, `accessToken`) and in hyphenated or camelCase form. Redaction is pattern-based: a secret logged without a telling key or format is not recognised.
 
 ### What is sent to the LLM
 
@@ -508,7 +512,7 @@ Covered keys: `password`, `passwd`, `pwd`, `token`, `api_key`, `apikey`, `secret
 - the error type, occurrence count and event count,
 - **the contents of source files** fetched from the repository (stack-trace files and files named by the analysis).
 
-Raw log bodies and stack traces are not sent; stack traces are only parsed locally to find file paths.
+Raw log bodies and stack traces are not sent to the LLM; stack traces are only parsed locally to find file paths. When tailfix opens a GitHub **issue**, it quotes up to 3 redacted sample events in it.
 
 For the CI feedback loop the LLM additionally receives the PR's diff, the files involved read from the PR branch, and an **excerpt of the failed job's log** (ANSI codes and timestamps stripped, at most 300 lines / 32 KB around the first failure, redacted like Loki messages). Polling CI never calls the LLM.
 
@@ -533,7 +537,7 @@ Every LLM and SCM adapter is wrapped in a `resilience.Executor[T]` built once at
 
 1. **Rate limiter** — smooth limiter, `max_executions` per `period`, waiting at most `max_wait_time`.
 2. **Circuit breaker** — opens after `failure_threshold` consecutive failures; closes after `success_threshold` successes; stays open for `delay`.
-3. **Retry** — up to `max_retries` retries with exponential back-off between `initial_delay` and `max_delay`. Only retryable errors are retried: HTTP 429, 5xx (including Anthropic's 529 overloaded), per-attempt timeouts, and network errors. 4xx errors (e.g. a 403 from a token without write access), decode errors, and truncated LLM output fail immediately.
+3. **Retry** — up to `max_retries` retries with exponential back-off between `initial_delay` and `max_delay`. Only retryable errors are retried: HTTP 429, 5xx (including Anthropic's 529 overloaded), per-attempt timeouts (not for LLM calls, which are long and may have been billed), and network errors. 4xx errors (e.g. a 403 from a token without write access), decode errors, and truncated LLM output fail immediately.
 4. **Timeout** — per attempt: `resilience.timeout.timeout` for SCM calls, `llm.timeout` for LLM calls.
 
 Because CB and RL are stateful, the executor is constructed once (not per call), so failure counts and token buckets accumulate correctly across requests.
@@ -600,6 +604,8 @@ make cover    # test + coverage gate (≥ 80%)
 make run      # go run ./cmd/tailfix run --config config.yaml
 ```
 
+CI (`.github/workflows/ci.yml`) runs formatting, vet, build, all tests including the PostgreSQL ones, the coverage gate, the race detector and a vulnerability scan on every pull request.
+
 ### Adding a new LLM provider
 
 1. Implement `ports.LLMProvider`:
@@ -645,7 +651,7 @@ tailfix/
 ├── internal/
 │   ├── adapters/
 │   │   ├── ingest/loki/     # Loki log-stream adapter
-│   │   ├── llm/anthropic/   # Anthropic Claude adapter (tool_use structured output)
+│   │   ├── llm/anthropic/   # Anthropic Claude adapter (JSON Schema structured output)
 │   │   ├── scm/github/      # GitHub PR adapter + FileFetcher
 │   │   └── stub/            # In-memory stub for tests
 │   ├── app/                 # Wiring: load config, wire adapters, run concurrent workers
@@ -661,7 +667,7 @@ tailfix/
 │       ├── detect/          # Sliding-window burst detector (populates Pattern + Summary)
 │       └── pipeline/        # Triage → analyse → remediate (+ repair loop) pipeline
 ├── docker/                  # Loki, Promtail, Grafana, tailfix config files
-├── Dockerfile               # Multi-stage build (golang:1.27-alpine → alpine:3.20)
+├── Dockerfile               # Multi-stage build (golang:1.27.5-alpine → alpine:3.23)
 └── docker-compose.yml       # Full local stack
 ```
 

@@ -8,12 +8,13 @@ import (
 )
 
 // testDirs mark a path as test code wherever they appear.
-var testDirs = []string{"/src/test/", "/test/", "/tests/", "__tests__/"}
+var testDirs = []string{"/src/test/", "/test/", "/tests/", "__tests__/", "/androidTest/", "/integrationTest/"}
 
 // testSuffixes and testPrefixes match test file names.
 var testSuffixes = []string{
-	"Test.java", "Tests.java", "Test.kt",
-	".test.ts", ".test.tsx", ".spec.ts", ".spec.tsx", ".test.js", ".spec.js",
+	"Test.java", "Tests.java", "IT.java", "Test.kt", "Tests.kt", "IT.kt",
+	".test.ts", ".test.tsx", ".spec.ts", ".spec.tsx", ".test.js", ".test.jsx", ".spec.js", ".spec.jsx",
+	".cy.ts", ".cy.tsx", ".cy.js", ".cy.jsx", "/conftest.py",
 	"_test.py", "_test.go",
 }
 
@@ -47,7 +48,7 @@ func IsTestFile(p string) bool {
 		return true
 	}
 	for _, s := range testSuffixes {
-		if strings.HasSuffix(name, s) {
+		if strings.HasSuffix("/"+name, s) {
 			return true
 		}
 	}
