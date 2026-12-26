@@ -2,9 +2,59 @@
 
 All settings, secrets, stored state and the Docker Compose stack. Start with the [README](../README.md).
 
-## Configuration
+## Use it with your own Loki
 
-Full reference for `config.yaml`:
+This is all you need if your logs are already in Loki. tailfix uses its defaults for everything else.
+
+**1. `config.yaml`:** change the four marked values.
+
+```yaml
+ingest:
+  kind: loki
+  url: http://loki.example.com:3100      # 1. your Loki
+  query: '{service="payment-api"}'       # 2. the logs of your app
+
+llm:
+  kind: anthropic
+
+scm:
+  kind: github
+  owner: your-name                       # 3. GitHub user or organisation
+  repo: your-repo                        # 4. the repository with the app's code
+  base_branch: main
+
+pipeline:
+  max_runs_per_hour: 2                   # keeps the cost low while you try it out
+```
+
+**2. `.env`:** the keys go here, never in `config.yaml`.
+
+```bash
+TAILFIX_ANTHROPIC_API_KEY=YOUR_ANTHROPIC_API_KEY
+TAILFIX_GITHUB_TOKEN=YOUR_GITHUB_TOKEN
+```
+
+The GitHub token needs the permissions listed under [Environment variables](#environment-variables).
+
+**3. Start it** in the folder with both files:
+
+```bash
+docker run --env-file .env -v ./config.yaml:/config.yaml:ro ghcr.io/mariocrosite/tailfix:0.1.0
+```
+
+It works when you see `tailfix started`. From then on it reads new errors; older ones are not analysed.
+
+| If | Then |
+|---|---|
+| Loki runs on the same computer | Inside Docker, `localhost` is the container itself. With Docker Desktop, use `http://host.docker.internal:3100` |
+| Loki needs a login (Grafana Cloud) | Add `ingest.auth`, see the full reference below |
+| you are not sure about `query` | Try it in Grafana under Explore first. It must show your app's errors |
+| you have several apps in different repositories | Add `targets`, see the full reference below |
+| tailfix should continue where it stopped after a restart | Set `state.kind: postgres` and `TAILFIX_DATABASE_URL`. Without it, errors logged while tailfix is off are missed |
+
+## Full reference
+
+Everything you can set in `config.yaml`:
 
 ```yaml
 # ── Ingest ────────────────────────────────────────────────────────────────────
