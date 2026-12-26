@@ -1,0 +1,6 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Made-up credentials that test the redaction"
+paths = ['''internal/sanitizer/sanitizer_test\.go''']

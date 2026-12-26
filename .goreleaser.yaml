@@ -1,0 +1,35 @@
+version: 2
+
+before:
+  hooks:
+    - sh -c "mkdir -p build && scripts/third-party-licenses.sh > build/THIRD_PARTY_LICENSES"
+
+builds:
+  - main: ./cmd/tailfix
+    env: [CGO_ENABLED=0]
+    goos: [linux, darwin, windows]
+    goarch: [amd64, arm64]
+    flags: [-trimpath]
+    ldflags: ["-s -w -X main.version={{ .Version }}"]
+
+archives:
+  - name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    files:
+      - LICENSE
+      - README.md
+      - config.yaml
+      - src: build/THIRD_PARTY_LICENSES
+        dst: THIRD_PARTY_LICENSES
+
+checksum:
+  name_template: checksums.txt
+
+changelog:
+  use: github-native
+
+release:
+  draft: true # a human reads the notes and publishes
+  prerelease: auto

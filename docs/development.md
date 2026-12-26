@@ -15,7 +15,7 @@ make cover    # test + coverage gate (≥ 80%)
 make run      # go run ./cmd/tailfix run --config config.yaml
 ```
 
-CI (`.github/workflows/ci.yml`) runs the linter (which also checks formatting), vet, build, all tests including the PostgreSQL ones, the coverage gate, the race detector, a vulnerability scan and an image build on every pull request.
+CI (`.github/workflows/ci.yml`) runs the linter (which also checks formatting), vet, build, all tests including the PostgreSQL ones, the coverage gate, the race detector, a vulnerability scan, a secret scan and an image build on every pull request.
 
 ### Run without Docker
 
@@ -64,6 +64,17 @@ export TAILFIX_GITHUB_TOKEN=github_pat_...
    `ChangeSet.Files` holds the full new content of each changed file. Make the call idempotent — a retry must not open a second PR.
 2. Implement `ports.FileFetcher` (wrap `ports.ErrFileNotFound` for missing files) so the pipeline can read source files.
 3. Add a case to `newRouting` in `internal/app/routing.go`.
+
+### Releasing
+
+Push a version tag from `main`:
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+`.github/workflows/release.yml` then builds the binaries for Linux, macOS and Windows, publishes the image `ghcr.io/mariocrosite/tailfix`, and creates a **draft** release. Read the generated notes on GitHub and publish it.
 
 ### Pictures in the README
 

@@ -17,3 +17,5 @@ go.work.sum
 /tailfix
 /docs/superpowers/
 /.superpowers/
+/dist/
+/build/

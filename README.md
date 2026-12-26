@@ -1,5 +1,9 @@
 # tailfix
 
+[![CI](https://github.com/MarioCroSite/tailfix/actions/workflows/ci.yml/badge.svg)](https://github.com/MarioCroSite/tailfix/actions/workflows/ci.yml)
+[![Go version](https://img.shields.io/github/go-mod/go-version/MarioCroSite/tailfix)](go.mod)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
 **tailfix watches your logs, finds the bug behind an error and opens a draft pull request with the fix.**
 
 You no longer have to spot the error in Grafana, dig through the stack trace and find the line that broke. You get a pull request to review.
@@ -122,6 +126,7 @@ More in [Security](docs/how-it-works.md#security) and [What is sent to the LLM](
 
 ## Good to know
 
+- **tailfix is new.** It is tested against simulated Loki, Claude and GitHub servers, not yet in production. Try it on a test repository first.
 - Logs must be in **Loki** and code on **GitHub** (GitHub Enterprise works too).
 - Only **GitHub Actions** logs can be read when CI fails. Other CI systems are seen as passed or failed.
 - The more complete the stack trace in your logs, the better the fix.
@@ -134,8 +139,16 @@ More in [Security](docs/how-it-works.md#security) and [What is sent to the LLM](
 | [Configuration](docs/configuration.md) | all settings, tokens and permissions, several repositories, PostgreSQL, Docker Compose |
 | [Development](docs/development.md) | building, testing, architecture, adding a new log source or AI provider |
 
+## Contributing
+
+Ideas, bug reports and pull requests are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). Please report security problems privately, as described in [SECURITY.md](SECURITY.md).
+
 ## What is next
 
 - Webhooks instead of polling, for a faster reaction
 - Reading logs from CI systems other than GitHub Actions
 - A GitHub App identity (`tailfix[bot]`)
+
+## License
+
+tailfix is released under the [MIT License](LICENSE). The Patrick Hand font in `art/src/font/` is under the [SIL Open Font License](art/src/font/OFL.txt).
