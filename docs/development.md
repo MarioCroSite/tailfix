@@ -168,6 +168,6 @@ tailfix/
 ├── art/                     # README pictures and the script that draws them
 ├── docs/                    # Detailed documentation
 ├── docker/                  # Loki, Promtail, Grafana, tailfix config files
-├── Dockerfile               # Multi-stage build (golang:1.27.5-alpine → alpine:3.23)
+├── Dockerfile               # Multi-stage build: compiled with Go, runs on Alpine
 └── docker-compose.yml       # Full local stack
 ```
