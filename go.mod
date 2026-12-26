@@ -3,7 +3,7 @@ module github.com/MarioCroSite/tailfix
 go 1.27.5
 
 require (
-	github.com/failsafe-go/failsafe-go v0.9.6
+	github.com/failsafe-go/failsafe-go v0.9.9
 	github.com/invopop/jsonschema v0.14.0
 	github.com/jackc/pgx/v5 v5.14.0
 	github.com/spf13/cobra v1.10.2
