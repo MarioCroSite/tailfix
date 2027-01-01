@@ -5,7 +5,7 @@ go 1.27.5
 require (
 	github.com/failsafe-go/failsafe-go v0.9.9
 	github.com/invopop/jsonschema v0.14.0
-	github.com/jackc/pgx/v5 v5.14.0
+	github.com/jackc/pgx/v5 v5.14.1
 	github.com/spf13/cobra v1.10.2
 	github.com/stretchr/testify v1.12.1
 	gopkg.in/yaml.v3 v3.0.1
